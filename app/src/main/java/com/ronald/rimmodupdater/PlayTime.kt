@@ -12,8 +12,11 @@ import java.io.File
  */
 object PlayTime {
     const val MOD_FOLDER = "ModSyncPlayTime"
-    const val MOD_PACKAGE = "ronald.modsync.playtime"
-    private const val ASSET_DIR = "playtime_mod/$MOD_FOLDER"
+    const val CALENDAR_FOLDER = "ModSyncCalendar"
+    /** Mod pendamping buatan ModSync (bukan mod Workshop): tidak ikut daftar mod. */
+    val COMPANIONS = listOf(MOD_FOLDER, CALENDAR_FOLDER)
+
+    private fun assetDir(folder: String) = (if (folder == CALENDAR_FOLDER) "calendar_mod/" else "playtime_mod/") + folder
 
     class SaveInfo(
         val name: String,
@@ -130,10 +133,10 @@ object PlayTime {
      * Versi mod PlayTime yang terpasang di folder Mods: null = belum terpasang,
      * "1.0.0" = terpasang tapi tanpa <modVersion> (build 56).
      */
-    fun installedVersion(ctx: Context, modsTree: String?): String? = try {
+    fun installedVersion(ctx: Context, modsTree: String?, folder: String = MOD_FOLDER): String? = try {
         if (modsTree == null) null else {
             val tree = Uri.parse(modsTree)
-            val dir = children(ctx, tree, rootId(tree)).firstOrNull { it.isDir && it.name.equals(MOD_FOLDER, ignoreCase = true) }
+            val dir = children(ctx, tree, rootId(tree)).firstOrNull { it.isDir && it.name.equals(folder, ignoreCase = true) }
             if (dir == null) null else {
                 val about = children(ctx, tree, dir.id).firstOrNull { it.isDir && it.name.equals("About", ignoreCase = true) }
                 val xml = about?.let { a -> children(ctx, tree, a.id).firstOrNull { !it.isDir && it.name.equals("About.xml", ignoreCase = true) } }
@@ -164,14 +167,14 @@ object PlayTime {
         return 0
     }
 
-    private const val REMOTE_ZIP = "https://github.com/ronaldoyosua2-droid/rimworld-mod-updater/releases/latest/download/ModSyncPlayTime.zip"
+    private const val REMOTE_BASE = "https://github.com/ronaldoyosua2-droid/rimworld-mod-updater/releases/latest/download/"
 
     /** Download mod PlayTime dari rilis GitHub terbaru (zip kecil). null kalau offline / gagal. */
-    fun fetchRemote(ctx: Context): File? = try {
-        val base = File(ctx.cacheDir, "playtime_remote")
+    fun fetchRemote(ctx: Context, folder: String = MOD_FOLDER): File? = try {
+        val base = File(ctx.cacheDir, "remote_$folder")
         base.deleteRecursively()
         base.mkdirs()
-        val c = java.net.URL(REMOTE_ZIP).openConnection() as java.net.HttpURLConnection
+        val c = java.net.URL("$REMOTE_BASE$folder.zip").openConnection() as java.net.HttpURLConnection
         c.connectTimeout = 6_000
         c.readTimeout = 8_000
         c.instanceFollowRedirects = true
@@ -191,15 +194,15 @@ object PlayTime {
                 }
             }
         }
-        File(base, MOD_FOLDER).takeIf { File(it, "About/About.xml").exists() }
+        File(base, folder).takeIf { File(it, "About/About.xml").exists() }
     } catch (e: Exception) {
-        AppLog.w("Cek mod PlayTime di GitHub gagal: ${e.message}")
+        AppLog.w("Cek mod $folder di GitHub gagal: ${e.message}")
         null
     }
 
     /** Salin isi mod dari dalam APK ke folder sementara (untuk dipasang ke folder Mods). */
-    fun extractMod(ctx: Context): File {
-        val out = File(ctx.cacheDir, "playtime_mod/$MOD_FOLDER")
+    fun extractMod(ctx: Context, folder: String = MOD_FOLDER): File {
+        val out = File(ctx.cacheDir, "bundled/$folder")
         out.deleteRecursively()
         fun copy(asset: String, dest: File) {
             val kids = ctx.assets.list(asset).orEmpty()
@@ -211,7 +214,7 @@ object PlayTime {
                 kids.forEach { copy("$asset/$it", File(dest, it)) }
             }
         }
-        copy(ASSET_DIR, out)
+        copy(assetDir(folder), out)
         if (!File(out, "About/About.xml").exists()) throw Exception(tr("File mod tidak ada di dalam aplikasi", "Mod files are missing from the app"))
         return out
     }
@@ -230,4 +233,11 @@ object PlayTime {
         val d = days % 60
         return if (y > 0) tr("$y tahun $d hari", "$y years $d days") else tr("$d hari", "$d days")
     }
+}
+
+/** Versi terbaru mod pendamping: dari GitHub kalau lebih baru, kalau tidak dari dalam APK. */
+fun PlayTime.latestSource(ctx: Context, folder: String): File {
+    var src = extractMod(ctx, folder)
+    fetchRemote(ctx, folder)?.let { r -> if (compare(versionOf(r), versionOf(src)) > 0) src = r }
+    return src
 }

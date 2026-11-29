@@ -32,6 +32,15 @@ jobs:
           (cd app/src/main/assets/playtime_mod && zip -qr ../../../../../ModSyncPlayTime.zip ModSyncPlayTime)
           find app/src/main/assets/playtime_mod -type f
 
+      - name: Build ModSync Calendar mod
+        run: |
+          dotnet build rimworld-mod/ModSyncCalendar/Source/ModSyncCalendar.csproj -c Release
+          rm -rf app/src/main/assets/calendar_mod
+          mkdir -p app/src/main/assets/calendar_mod/ModSyncCalendar
+          cp -r rimworld-mod/ModSyncCalendar/About rimworld-mod/ModSyncCalendar/Assemblies app/src/main/assets/calendar_mod/ModSyncCalendar/
+          (cd app/src/main/assets/calendar_mod && zip -qr ../../../../../ModSyncCalendar.zip ModSyncCalendar)
+          find app/src/main/assets/calendar_mod -type f
+
       - name: Decrypt signing key
         env:
           SIGNING_PASS: ${{ secrets.SIGNING_PASS }}
@@ -91,3 +100,4 @@ jobs:
           files: |
             ModSyncUpdate.apk
             ModSyncPlayTime.zip
+            ModSyncCalendar.zip

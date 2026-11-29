@@ -1,3 +1,5 @@
-- 🧩 **ModSync PlayTime mod v1.1.0** — now marked for **RimWorld 1.7** (no more version warning) and the copyright line shows correctly.
-- ⟳ **Update the PlayTime mod right from the app** — played_time checks the latest GitHub release; if a newer mod exists you get an **UPDATE PLAYTIME MOD** button (no new APK needed for future mod fixes). Works offline with the copy inside the app.
-- 🗂️ **Autosaves are grouped with their colony** — one card per colony (+N autosaves), so the total play time is no longer counted twice.
+- 📅 **New companion mod: ModSync Calendar** (RimWorld 1.7, needs Harmony) — dates show as **12 months of 5 days** (January–December) and the year as a **real-world year**, e.g. `4th of September, 2026`.
+- 🗓️ Each colony gets its own start year (real year when the mod first opens the save, minus the years already played). It's stored in the save and can be changed in **Options → Mod settings → ModSync Calendar**.
+- 🎮 Display only: seasons, quests, events and pawn ages are unchanged.
+- 🧩 **New ☰ menu: modsync_mods** — install or update both companion mods (PlayTime + Calendar) in one place, straight from GitHub.
+- 📦 `ModSyncCalendar.zip` is attached to this release for manual install.
