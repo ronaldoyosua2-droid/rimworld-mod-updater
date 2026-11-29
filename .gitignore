@@ -10,3 +10,8 @@ rimworld-mod/ModSyncPlayTime/Source/obj/
 rimworld-mod/ModSyncPlayTime/Source/bin/
 app/src/main/assets/playtime_mod/
 ModSyncPlayTime.zip
+rimworld-mod/ModSyncCalendar/Assemblies/
+rimworld-mod/ModSyncCalendar/Source/obj/
+rimworld-mod/ModSyncCalendar/Source/bin/
+app/src/main/assets/calendar_mod/
+ModSyncCalendar.zip

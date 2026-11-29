@@ -513,6 +513,10 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, px(6), 0, px(10))
                 setOnClickListener { drawer.closeDrawers(); showPlayTime() }
             })
+            addView(term("> modsync_mods 🧩", 11f, Hx.GREEN).apply {
+                setPadding(0, px(0), 0, px(10))
+                setOnClickListener { drawer.closeDrawers(); showCompanionMods() }
+            })
             drawerSettings = term("> settings · ${if (Lang.en) "EN" else "ID"}", 11f, Hx.GREEN).apply {
                 setPadding(0, px(6), 0, px(10))
                 setOnClickListener {
@@ -912,7 +916,13 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun installPlayTimeMod(update: Boolean = false) {
+    private fun installPlayTimeMod(update: Boolean = false) =
+        installCompanion(PlayTime.MOD_FOLDER, update, playTimeSrc) { showPlayTime() }
+
+    /** Pasang / update mod pendamping ([folder]) ke folder Mods RimWorld. */
+    private fun installCompanion(folder: String, update: Boolean, source: File?, after: () -> Unit) {
+        val calendar = folder == PlayTime.CALENDAR_FOLDER
+        val title = if (calendar) "ModSync Calendar" else "ModSync PlayTime"
         if (busy) { toast(tr("Tunggu proses selesai dulu", "Wait for the current task to finish")); return }
         val root = installRootUri()
         if (root == null) {
@@ -920,17 +930,17 @@ class MainActivity : AppCompatActivity() {
                 .setTitle(tr("Pilih folder Mods", "Choose the Mods folder"))
                 .setMessage(tr("Folder Mods RimWorld belum diketahui. Pilih folder Mods-nya.", "The RimWorld Mods folder isn't known yet. Choose the Mods folder."))
                 .setNeutralButton(tr("Batal", "Cancel"), null)
-                .setPositiveButton(tr("Pilih", "Choose")) { _, _ -> afterOutputPicked = { installPlayTimeMod(update) }; pickOutput.launch(null) }
+                .setPositiveButton(tr("Pilih", "Choose")) { _, _ -> afterOutputPicked = { installCompanion(folder, update, source, after) }; pickOutput.launch(null) }
                 .show()
             return
         }
         lifecycleScope.launch {
             val err = withContext(Dispatchers.IO) {
                 try {
-                    val src = playTimeSrc?.takeIf { File(it, "About/About.xml").exists() } ?: PlayTime.extractMod(this@MainActivity)
+                    val src = source?.takeIf { File(it, "About/About.xml").exists() } ?: PlayTime.extractMod(this@MainActivity, folder)
                     val out = DocumentFile.fromTreeUri(this@MainActivity, Uri.parse(root))
                         ?: throw Exception(tr("Folder Mods tidak bisa dibuka", "Can't open the Mods folder"))
-                    ModFiles.writeNewFolder(this@MainActivity, out, PlayTime.MOD_FOLDER, src, {})
+                    ModFiles.writeNewFolder(this@MainActivity, out, folder, src, {})
                     null
                 } catch (e: Exception) {
                     e
@@ -938,22 +948,92 @@ class MainActivity : AppCompatActivity() {
             }
             if (isFinishing) return@launch
             if (err == null) {
-                AppLog.i("Mod ModSync PlayTime ${if (update) "diupdate" else "dipasang"} ke folder Mods")
+                AppLog.i("Mod $title ${if (update) "diupdate" else "dipasang"} ke folder Mods")
                 CmdDialog(this@MainActivity)
-                    .setTitle(if (update) tr("Mod PlayTime diupdate ✓", "PlayTime mod updated ✓") else tr("Mod PlayTime terpasang ✓", "PlayTime mod installed ✓"))
-                    .setMessage(if (update) tr("Restart RimWorld supaya versi baru dipakai. Tidak perlu enable ulang, jam main yang sudah tercatat tetap ada.",
-                        "Restart RimWorld to use the new version. No need to enable it again; recorded play time is kept.") else tr("Langkah berikutnya:\n1. Buka RimWorld → Mods\n2. Aktifkan \"ModSync PlayTime\" (urutan bebas)\n3. Restart RimWorld\n4. Buka save → mulai dihitung (AFK & pause ikut)",
+                    .setTitle(if (update) tr("$title diupdate ✓", "$title updated ✓") else tr("$title terpasang ✓", "$title installed ✓"))
+                    .setMessage(if (update) tr("Restart RimWorld supaya versi baru dipakai. Tidak perlu enable ulang, data yang tersimpan di save tetap ada.",
+                        "Restart RimWorld to use the new version. No need to enable it again; data stored in your saves is kept.") else if (calendar) tr(
+                        "Langkah berikutnya:\n1. Pastikan Harmony aktif\n2. Buka RimWorld → Mods → aktifkan \"ModSync Calendar\" (di bawah Harmony)\n3. Restart RimWorld\n4. Buka save → tanggal jadi 12 bulan + tahun nyata\n\nTahun bisa diubah di Options → Mod settings → ModSync Calendar.",
+                        "Next steps:\n1. Make sure Harmony is enabled\n2. Open RimWorld → Mods → enable \"ModSync Calendar\" (below Harmony)\n3. Restart RimWorld\n4. Load a save → 12-month dates + real year\n\nChange the year in Options → Mod settings → ModSync Calendar.") else tr("Langkah berikutnya:\n1. Buka RimWorld → Mods\n2. Aktifkan \"ModSync PlayTime\" (urutan bebas)\n3. Restart RimWorld\n4. Buka save → mulai dihitung (AFK & pause ikut)",
                         "Next steps:\n1. Open RimWorld → Mods\n2. Enable \"ModSync PlayTime\" (any load order)\n3. Restart RimWorld\n4. Load a save → counting starts (AFK & pause included)"))
-                    .setPositiveButton("OK") { _, _ -> showPlayTime() }
+                    .setPositiveButton("OK") { _, _ -> after() }
                     .show()
             } else {
-                AppLog.e("Gagal pasang mod PlayTime", err)
+                AppLog.e("Gagal pasang mod $title", err)
                 CmdDialog(this@MainActivity)
                     .setTitle(tr("Gagal pasang mod", "Couldn't install the mod"))
                     .setMessage(err.message ?: err.toString())
                     .setPositiveButton("OK", null)
                     .show()
             }
+        }
+    }
+
+    // ------------------------------------------------------------------ modsync_mods
+
+    private class CompanionMod(val folder: String, val title: String, val tag: String, val info: String, val needsHarmony: Boolean)
+
+    private fun showCompanionMods() {
+        if (game == Game.ZOMBOID) {
+            CmdDialog(this).setTitle("modsync_mods · ZOMBOID")
+                .setMessage(tr("Mod pendamping baru tersedia untuk RimWorld.", "Companion mods are RimWorld-only for now."))
+                .setPositiveButton("OK", null).show()
+            return
+        }
+        val mods = listOf(
+            CompanionMod(PlayTime.MOD_FOLDER, "ModSync PlayTime", "PLAYTIME",
+                tr("jam main per save (AFK & pause ikut)", "play time per save (AFK & pause included)"), false),
+            CompanionMod(PlayTime.CALENDAR_FOLDER, "ModSync Calendar", "CALENDAR",
+                tr("12 bulan × 5 hari · tahun nyata", "12 months × 5 days · real year"), true),
+        )
+        val loading = CmdDialog(this).setTitle("modsync_mods · RIMWORLD")
+            .setMessage(tr("cek versi mod…", "checking mod versions…")).setCancelable(false).show()
+        lifecycleScope.launch {
+            val root = installRootUri()
+            val info = withContext(Dispatchers.IO) {
+                mods.map { m ->
+                    val installed = PlayTime.installedVersion(this@MainActivity, root, m.folder)
+                    val src = try { PlayTime.latestSource(this@MainActivity, m.folder) } catch (e: Exception) { null }
+                    Triple(m, installed, src)
+                }
+            }
+            loading.dismiss()
+            if (isFinishing) return@launch
+            var dialog: android.app.Dialog? = null
+            val body = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                info.forEach { (m, installed, src) ->
+                    val latest = src?.let { PlayTime.versionOf(it) }
+                    val outdated = installed != null && latest != null && PlayTime.compare(installed, latest) < 0
+                    val ok = installed != null && !outdated
+                    val inner = LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        addView(term(m.title, 13f, Hx.BRIGHT, bold = true))
+                        addView(term("status: " + when {
+                            outdated -> tr("⟳ update tersedia v$installed → v$latest", "⟳ update available v$installed → v$latest")
+                            installed != null -> tr("✓ terpasang v$installed", "✓ installed v$installed")
+                            else -> tr("✗ belum terpasang", "✗ not installed")
+                        } + if (m.needsHarmony) tr(" · butuh Harmony", " · needs Harmony") else "", 11.5f, if (ok) Hx.GREEN else Hx.AMBER))
+                        addView(term(m.info, 10.5f, Hx.DIM))
+                        if (!ok && src != null) {
+                            addView(button(if (outdated) "UPDATE" else "INSTALL", solid = true) {
+                                dialog?.dismiss()
+                                installCompanion(m.folder, outdated, src) { showCompanionMods() }
+                            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = px(6) })
+                        }
+                    }
+                    val tag = m.tag + if (installed == null) " · NEW" else ""
+                    addView(HudBox(this@MainActivity, tag, mode = if (ok) HudBox.Mode.OK else HudBox.Mode.INFO).apply { addView(inner) },
+                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = px(8) })
+                }
+                if (root == null) addView(term(tr("> folder Mods belum diketahui: akan diminta saat INSTALL", "> Mods folder unknown: you'll be asked on INSTALL"), 10.5f, Hx.AMBER).apply { setPadding(0, px(8), 0, 0) })
+            }
+            AppLog.i("modsync_mods: " + info.joinToString { "${it.first.folder}=${it.second ?: "-"}/${it.third?.let { s -> PlayTime.versionOf(s) } ?: "?"}" })
+            dialog = CmdDialog(this@MainActivity)
+                .setTitle("modsync_mods · RIMWORLD")
+                .setRawView(body)
+                .setPositiveButton(tr("Tutup", "Close"), null)
+                .show()
         }
     }
 
