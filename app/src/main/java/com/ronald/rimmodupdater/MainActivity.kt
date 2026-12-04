@@ -1797,14 +1797,27 @@ class MainActivity : AppCompatActivity() {
                 if (ids.isEmpty()) {
                     toast(tr("Link/ID tidak dikenali", "Link/ID not recognized"))
                 } else {
-                    ids.forEach { id ->
-                        if (visible.none { it.workshopId == id && it.sourceType == "none" }) {
-                            mods.add(ModEntry(workshopId = id, name = "Mod $id", sourceType = "none", game = game.key))
+                    lifecycleScope.launch {
+                        // koleksi → isi koleksinya yang ditambahkan (koleksi sendiri tidak bisa di-download)
+                        val expanded = withContext(Dispatchers.IO) {
+                            ids.flatMap { id ->
+                                val kids = try { WorkshopApi.collectionChildren(id) } catch (e: Exception) { null }
+                                if (kids != null) {
+                                    AppLog.i("LINK/ID $id adalah koleksi: ${kids.size} mod")
+                                    kids.filter { !isInstalled(it) }
+                                } else listOf(id)
+                            }.distinct()
                         }
+                        if (expanded.size != ids.size) toast(tr("Koleksi dibuka: ${expanded.size} mod ditambahkan", "Collection expanded: ${expanded.size} mods added"))
+                        expanded.forEach { id ->
+                            if (visible.none { it.workshopId == id && it.sourceType == "none" }) {
+                                mods.add(ModEntry(workshopId = id, name = "Mod $id", sourceType = "none", game = game.key))
+                            }
+                        }
+                        store.save(mods)
+                        renderList()
+                        checkUpdates()
                     }
-                    store.save(mods)
-                    renderList()
-                    checkUpdates()
                 }
             }
             .setNegativeButton(tr("Batal", "Cancel"), null)
@@ -2218,6 +2231,11 @@ class MainActivity : AppCompatActivity() {
     /** Cek mod yang dibutuhkan (Required items), lalu konfirmasi dan pasang. */
     private fun confirmInstall(d: WorkshopApi.Details) {
         lifecycleScope.launch {
+            // koleksi (mis. "LFS Mods" berisi 30 mod): jangan di-download sekaligus → pecah jadi mod satuan
+            val kids = withContext(Dispatchers.IO) {
+                try { WorkshopApi.collectionChildren(d.id) } catch (e: Exception) { AppLog.w("Cek koleksi ${d.id} gagal: ${e.message}"); null }
+            }
+            if (kids != null) { confirmCollection(d, kids); return@launch }
             toast(tr("Memeriksa mod yang dibutuhkan…", "Checking required mods…"))
             val req = withContext(Dispatchers.IO) {
                 try {
@@ -2261,6 +2279,46 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** Koleksi Workshop: tampilkan isinya (yang sudah terpasang tidak dicentang), lalu pasang satu per satu. */
+    private suspend fun confirmCollection(c: WorkshopApi.Details, ids: List<String>) {
+        toast(tr("Membaca isi koleksi (${ids.size} mod)…", "Reading collection (${ids.size} mods)…"))
+        val details = withContext(Dispatchers.IO) {
+            try { WorkshopApi.getDetails(ids) } catch (e: Exception) { AppLog.w("Detail koleksi gagal: ${e.message}"); emptyMap() }
+        }
+        val items = ids.mapNotNull { details[it] }.filter { it.ok }
+        val installed = items.count { isInstalled(it.id) }
+        val todo = items.size - installed
+        AppLog.i("Koleksi ${c.id} (${c.title}): ${ids.size} item, ${items.size} valid, $installed sudah terpasang")
+        val checks = items.map { r ->
+            val have = isInstalled(r.id)
+            android.widget.CheckBox(this).apply {
+                text = (r.title ?: r.id) + " · " + fmtSize(r.fileSize) + if (have) tr("  ✓ terpasang", "  ✓ installed") else ""
+                isChecked = !have
+                setTextColor(if (have) Hx.DIM else Hx.BRIGHT)
+                typeface = Hx.MONO
+                textSize = 11.5f
+                buttonTintList = android.content.res.ColorStateList.valueOf(Hx.GREEN)
+            }
+        }
+        val view = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            checks.forEach { addView(it) }
+        }
+        val msg = tr(
+            "Ini KOLEKSI berisi ${items.size} mod.\n$installed sudah terpasang, $todo akan dipasang satu per satu.",
+            "This is a COLLECTION of ${items.size} mods.\n$installed already installed, $todo will be installed one by one.")
+        CmdDialog(this)
+            .setTitle("install \"${c.title ?: c.id}\"")
+            .setMessage(msg)
+            .setView(view)
+            .setNegativeButton(tr("Batal", "Cancel"), null)
+            .setPositiveButton("INSTALL") { _, _ ->
+                val chosen = items.filterIndexed { i, _ -> checks[i].isChecked }
+                if (chosen.isEmpty()) toast(tr("Tidak ada mod yang dipilih", "No mods selected")) else installMods(chosen)
+            }
+            .show()
+    }
+
     /** Download & pasang mod baru langsung ke folder mod game ini. */
     private fun installMods(list: List<WorkshopApi.Details>) {
         if (busy || list.isEmpty()) return
@@ -2292,7 +2350,16 @@ class MainActivity : AppCompatActivity() {
                 panel.items(states.toList())
                 panel.caption("INSTALL · ${i + 1} OF ${list.size}")
                 panel.title(name)
-                AppLog.i("Install ${d.id} ($name) ke $rootUri")
+                AppLog.i("Install ${d.id} ($name) ke $rootUri [${i + 1}/${list.size}]")
+                // pengaman: koleksi tidak pernah di-download langsung (memori habis → crash)
+                val isCollection = (d.contentId.isBlank() || d.contentId == "0") &&
+                    withContext(Dispatchers.IO) { try { WorkshopApi.collectionChildren(d.id) } catch (_: Exception) { null } } != null
+                if (isCollection) {
+                    states[i] = name to ProgressPanel.ItemState.FAILED
+                    panel.log("SKIP", tr("$name adalah koleksi: pasang lewat [+] INSTALL", "$name is a collection: install it via [+] INSTALL"), error = true)
+                    panel.items(states.toList())
+                    return@forEachIndexed
+                }
                 val tmp = ModEntry(workshopId = d.id, name = name, sourceType = "none", game = game.key,
                     remoteTitle = d.title, remoteVersion = d.contentId, remoteSize = d.fileSize, remoteTime = d.timeUpdated)
                 val written = mutableListOf<String>()

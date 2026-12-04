@@ -1,0 +1,36 @@
+name: Collection check
+
+on:
+  push:
+    branches: [ collection ]
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.14.3
+      - name: Krafs versions
+        run: curl -s https://api.nuget.org/v3-flatcontainer/krafs.rimworld.ref/index.json | tr ',' '\n' | tail -8
+      - name: Build mods
+        run: |
+          dotnet build rimworld-mod/ModSyncPlayTime/Source/ModSyncPlayTime.csproj -c Release
+          dotnet build rimworld-mod/ModSyncCalendar/Source/ModSyncCalendar.csproj -c Release
+          ls -la rimworld-mod/ModSyncCalendar/Assemblies
+          mkdir -p app/src/main/assets/playtime_mod/ModSyncPlayTime app/src/main/assets/calendar_mod/ModSyncCalendar
+          cp -r rimworld-mod/ModSyncPlayTime/About rimworld-mod/ModSyncPlayTime/Assemblies app/src/main/assets/playtime_mod/ModSyncPlayTime/
+          cp -r rimworld-mod/ModSyncCalendar/About rimworld-mod/ModSyncCalendar/Assemblies app/src/main/assets/calendar_mod/ModSyncCalendar/
+      - name: Compile app (debug)
+        run: |
+          set -o pipefail
+          gradle :app:assembleDebug --console=plain 2>&1 | tee build.log
+      - name: Report errors
+        if: failure()
+        run: |
+          grep -E "^e: |What went wrong" -A3 build.log | head -40
