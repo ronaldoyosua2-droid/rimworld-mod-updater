@@ -8,6 +8,9 @@ import java.net.URL
 object WorkshopApi {
     const val RIMWORLD_APP_ID = 294100
 
+    /** Item tanpa konten sendiri (tidak ada manifest) = koleksi / paket berisi mod lain. */
+    fun hasNoContent(d: Details) = d.contentId.isBlank() || d.contentId == "0"
+
     data class Details(
         val id: String,
         val ok: Boolean,
@@ -84,5 +87,49 @@ object WorkshopApi {
             }
         }
         return result
+    }
+
+    /**
+     * Isi koleksi Workshop: daftar ID mod di dalamnya, atau null kalau [id] bukan koleksi.
+     * Koleksi di dalam koleksi ikut dibuka (maks. 3 tingkat), ID dobel dibuang.
+     * Koleksi TIDAK boleh di-download langsung: downloader akan mengambil semua isinya sekaligus (memori habis).
+     */
+    fun collectionChildren(id: String): List<String>? {
+        val out = LinkedHashSet<String>()
+        var isCollection = false
+        fun walk(cid: String, depth: Int) {
+            val kids = fetchCollection(cid) ?: return
+            if (depth == 0) isCollection = true
+            kids.forEach { (childId, type) ->
+                if (type == 2) { if (depth < 3 && childId != id) walk(childId, depth + 1) } else out += childId
+            }
+        }
+        walk(id, 0)
+        return if (isCollection) out.toList() else null
+    }
+
+    /** Anak langsung sebuah koleksi: (id, filetype; 2 = koleksi). null = bukan koleksi / gagal. */
+    private fun fetchCollection(id: String): List<Pair<String, Int>>? {
+        val conn = URL("https://api.steampowered.com/ISteamRemoteStorage/GetCollectionDetails/v1/")
+            .openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 20_000
+            conn.readTimeout = 30_000
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+            conn.outputStream.use { it.write("collectioncount=1&publishedfileids%5B0%5D=$id".toByteArray()) }
+            if (conn.responseCode != 200) throw Exception("Steam API error HTTP ${conn.responseCode}")
+            val text = conn.inputStream.bufferedReader().use { it.readText() }
+            val d = JSONObject(text).getJSONObject("response").optJSONArray("collectiondetails")?.optJSONObject(0) ?: return null
+            val kids = d.optJSONArray("children") ?: return null
+            if (kids.length() == 0) return null
+            return List(kids.length()) { i ->
+                val o = kids.getJSONObject(i)
+                o.optString("publishedfileid") to o.optInt("filetype")
+            }.filter { it.first.isNotBlank() }
+        } finally {
+            conn.disconnect()
+        }
     }
 }

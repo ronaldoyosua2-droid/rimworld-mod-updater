@@ -1,5 +1,3 @@
-- 📅 **New companion mod: ModSync Calendar** (RimWorld 1.7, needs Harmony) — dates show as **12 months of 5 days** (January–December) and the year as a **real-world year**, e.g. `4th of September, 2026`.
-- 🗓️ Each colony gets its own start year (real year when the mod first opens the save, minus the years already played). It's stored in the save and can be changed in **Options → Mod settings → ModSync Calendar**.
-- 🎮 Display only: seasons, quests, events and pawn ages are unchanged.
-- 🧩 **New ☰ menu: modsync_mods** — install or update both companion mods (PlayTime + Calendar) in one place, straight from GitHub.
-- 📦 `ModSyncCalendar.zip` is attached to this release for manual install.
+- 🐛 **Fixed: crash when installing a Workshop collection** (e.g. "LFS Mods"). The app used to download every mod of the collection at once and ran out of memory.
+- 📚 **Collections are now opened first** — you see the list of mods inside, already-installed ones are unticked, and the rest install **one by one** (mod 5/26…). If one fails, the others still continue.
+- 🔗 Pasting a collection link in **[+] LINK/ID** adds the mods inside it instead of the collection itself.
