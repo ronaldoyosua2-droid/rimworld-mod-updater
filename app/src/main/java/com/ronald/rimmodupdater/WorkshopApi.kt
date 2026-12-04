@@ -8,6 +8,9 @@ import java.net.URL
 object WorkshopApi {
     const val RIMWORLD_APP_ID = 294100
 
+    /** Item tanpa konten sendiri (tidak ada manifest) = koleksi / paket berisi mod lain. */
+    fun hasNoContent(d: Details) = d.contentId.isBlank() || d.contentId == "0"
+
     data class Details(
         val id: String,
         val ok: Boolean,

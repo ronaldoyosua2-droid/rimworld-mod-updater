@@ -1800,8 +1800,10 @@ class MainActivity : AppCompatActivity() {
                     lifecycleScope.launch {
                         // koleksi → isi koleksinya yang ditambahkan (koleksi sendiri tidak bisa di-download)
                         val expanded = withContext(Dispatchers.IO) {
+                            val info = try { WorkshopApi.getDetails(ids) } catch (e: Exception) { emptyMap() }
                             ids.flatMap { id ->
-                                val kids = try { WorkshopApi.collectionChildren(id) } catch (e: Exception) { null }
+                                val empty = info[id]?.let { WorkshopApi.hasNoContent(it) } ?: false
+                                val kids = if (!empty) null else try { WorkshopApi.collectionChildren(id) } catch (e: Exception) { null }
                                 if (kids != null) {
                                     AppLog.i("LINK/ID $id adalah koleksi: ${kids.size} mod")
                                     kids.filter { !isInstalled(it) }
@@ -2233,7 +2235,9 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             // koleksi (mis. "LFS Mods" berisi 30 mod): jangan di-download sekaligus → pecah jadi mod satuan
             val kids = withContext(Dispatchers.IO) {
-                try { WorkshopApi.collectionChildren(d.id) } catch (e: Exception) { AppLog.w("Cek koleksi ${d.id} gagal: ${e.message}"); null }
+                // hanya item tanpa konten sendiri: mod biasa yang punya Required items bukan koleksi
+                if (!WorkshopApi.hasNoContent(d)) null
+                else try { WorkshopApi.collectionChildren(d.id) } catch (e: Exception) { AppLog.w("Cek koleksi ${d.id} gagal: ${e.message}"); null }
             }
             if (kids != null) { confirmCollection(d, kids); return@launch }
             toast(tr("Memeriksa mod yang dibutuhkan…", "Checking required mods…"))
@@ -2352,7 +2356,7 @@ class MainActivity : AppCompatActivity() {
                 panel.title(name)
                 AppLog.i("Install ${d.id} ($name) ke $rootUri [${i + 1}/${list.size}]")
                 // pengaman: koleksi tidak pernah di-download langsung (memori habis → crash)
-                val isCollection = (d.contentId.isBlank() || d.contentId == "0") &&
+                val isCollection = WorkshopApi.hasNoContent(d) &&
                     withContext(Dispatchers.IO) { try { WorkshopApi.collectionChildren(d.id) } catch (_: Exception) { null } } != null
                 if (isCollection) {
                     states[i] = name to ProgressPanel.ItemState.FAILED
