@@ -95,6 +95,15 @@ object WorkshopApi {
      * Koleksi TIDAK boleh di-download langsung: downloader akan mengambil semua isinya sekaligus (memori habis).
      */
     fun collectionChildren(id: String): List<String>? {
+        val api = try { collectionChildrenApi(id) } catch (e: Exception) { AppLog.w("GetCollectionDetails $id gagal: ${e.message}"); null }
+        if (!api.isNullOrEmpty()) return api
+        // cadangan: baca halaman Workshop koleksinya
+        return try { WorkshopSearch.collectionItems(id).takeIf { it.isNotEmpty() } } catch (e: Exception) {
+            AppLog.w("Halaman koleksi $id gagal: ${e.message}"); null
+        }
+    }
+
+    private fun collectionChildrenApi(id: String): List<String>? {
         val out = LinkedHashSet<String>()
         var isCollection = false
         fun walk(cid: String, depth: Int) {

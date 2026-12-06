@@ -5,6 +5,7 @@ import `in`.dragonbra.javasteam.depotdownloader.DepotDownloader
 import `in`.dragonbra.javasteam.depotdownloader.IDownloadListener
 import `in`.dragonbra.javasteam.depotdownloader.data.DownloadItem
 import `in`.dragonbra.javasteam.depotdownloader.data.PubFileItem
+import `in`.dragonbra.javasteam.depotdownloader.data.UgcItem
 import `in`.dragonbra.javasteam.enums.EResult
 import `in`.dragonbra.javasteam.enums.EWorkshopFileType
 import `in`.dragonbra.javasteam.steam.authentication.AuthPollResult
@@ -630,9 +631,26 @@ object SteamManager {
 
         val partial = onlyFiles != null && restrictFiles(dd, onlyFiles)
 
+        // Download HANYA konten item ini (UGC = manifest-nya sendiri). Lewat PubFileItem, sebuah koleksi
+        // ikut men-download semua isinya sekaligus → memori habis → crash (mis. "LFS Mods", 29 mod).
+        val details = try { WorkshopApi.getDetails(listOf(workshopId.toString()))[workshopId.toString()] } catch (e: Exception) {
+            AppLog.w("Detail $workshopId gagal dibaca (${e.message}), pakai cara lama"); null
+        }
+        if (details != null && details.ok && WorkshopApi.hasNoContent(details)) {
+            throw CollectionException(workshopId)
+        }
+        val ugc = details?.contentId?.toLongOrNull()?.takeIf { it > 0 }
+
         try {
             dd.add(
-                PubFileItem(
+                if (ugc != null) UgcItem(
+                    appId = appId,
+                    ugcId = ugc,
+                    installToGameNameDirectory = false,
+                    installDirectory = dir.absolutePath,
+                    verify = false,
+                    downloadManifestOnly = manifestOnly,
+                ) else PubFileItem(
                     appId = appId,
                     pubFile = workshopId,
                     installToGameNameDirectory = false,
@@ -659,4 +677,9 @@ object SteamManager {
         }
         partial
     }
+
+    /** Item Workshop tanpa konten sendiri: koleksi / paket berisi mod lain. Tidak di-download langsung. */
+    class CollectionException(val id: Long) : Exception(
+        tr("Ini koleksi/paket berisi mod lain, bukan mod. Pasang lewat [+] INSTALL supaya isinya dipasang satu per satu.",
+            "This is a collection/pack of other mods, not a mod. Install it via [+] INSTALL so its mods are installed one by one."))
 }

@@ -418,6 +418,15 @@ class MainActivity : AppCompatActivity() {
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(header)
+                updateBanner = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    visibility = View.GONE
+                    background = boxBg(0x14E2B34A, Hx.AMBER, 6)
+                    setPadding(px(10), px(9), px(10), px(9))
+                }
+                addView(updateBanner, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = px(12)
+                })
                 addView(target, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     topMargin = px(12)
                 })
@@ -512,6 +521,10 @@ class MainActivity : AppCompatActivity() {
             addView(term("> played_time ⏱", 11f, Hx.GREEN).apply {
                 setPadding(0, px(6), 0, px(10))
                 setOnClickListener { drawer.closeDrawers(); showPlayTime() }
+            })
+            addView(term("> check app update ⟳", 11f, Hx.GREEN).apply {
+                setPadding(0, px(0), 0, px(10))
+                setOnClickListener { drawer.closeDrawers(); checkAppUpdate(manual = true) }
             })
             addView(term("> modsync_mods 🧩", 11f, Hx.GREEN).apply {
                 setPadding(0, px(0), 0, px(10))
@@ -965,6 +978,115 @@ class MainActivity : AppCompatActivity() {
                     .setMessage(err.message ?: err.toString())
                     .setPositiveButton("OK", null)
                     .show()
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ app update
+
+    private lateinit var updateBanner: LinearLayout
+    private var lastUpdateCheck = 0L
+
+    private fun checkAppUpdate(manual: Boolean) {
+        lastUpdateCheck = System.currentTimeMillis()
+        lifecycleScope.launch {
+            if (manual) toast(tr("Cek update aplikasi…", "Checking for app update…"))
+            val info = withContext(Dispatchers.IO) { AppUpdate.check() }
+            if (isFinishing) return@launch
+            val skipped = getSharedPreferences("settings", MODE_PRIVATE).getInt("skipBuild", 0)
+            when {
+                info == null -> {
+                    updateBanner.visibility = View.GONE
+                    if (manual) toast(tr("Sudah versi terbaru (build ${BuildConfig.VERSION_CODE})", "Already up to date (build ${BuildConfig.VERSION_CODE})"))
+                }
+                !manual && info.build == skipped -> updateBanner.visibility = View.GONE
+                else -> {
+                    AppLog.i("Update aplikasi tersedia: build ${info.build}")
+                    showUpdateBanner(info)
+                }
+            }
+        }
+    }
+
+    private fun showUpdateBanner(info: AppUpdate.Info) {
+        updateBanner.removeAllViews()
+        updateBanner.addView(term(tr("⟳ app_update: build ${info.build} tersedia", "⟳ app_update: build ${info.build} available"), 12f, Hx.AMBER, bold = true))
+        info.notes.take(3).forEach { n ->
+            updateBanner.addView(term("• $n", 10.5f, Hx.BRIGHT).apply { setPadding(0, px(3), 0, 0) })
+        }
+        updateBanner.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, px(8), 0, 0)
+            addView(button("UPDATE", solid = true, small = true) { startAppUpdate(info) },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = px(8) })
+            addView(button(tr("NANTI", "LATER"), small = true) {
+                getSharedPreferences("settings", MODE_PRIVATE).edit().putInt("skipBuild", info.build).apply()
+                updateBanner.visibility = View.GONE
+            })
+        })
+        updateBanner.visibility = View.VISIBLE
+    }
+
+    private fun startAppUpdate(info: AppUpdate.Info) {
+        if (!AppUpdate.canInstall(this)) {
+            CmdDialog(this)
+                .setTitle(tr("Izin pasang aplikasi", "Allow app install"))
+                .setMessage(tr("Android perlu izin \"Install unknown apps\" untuk ModSync Update (sekali saja).\n\nNyalakan izinnya, kembali ke sini, lalu tekan UPDATE lagi.",
+                    "Android needs the \"Install unknown apps\" permission for ModSync Update (one time only).\n\nTurn it on, come back, then tap UPDATE again."))
+                .setNeutralButton(tr("Batal", "Cancel"), null)
+                .setPositiveButton(tr("Buka pengaturan", "Open settings")) { _, _ ->
+                    try { AppUpdate.openInstallPermission(this) } catch (e: Exception) { toast(e.message ?: "error") }
+                }
+                .show()
+            return
+        }
+        val bar = term("", 12f, Hx.GREEN)
+        val sizeText = term(tr("menyambung…", "connecting…"), 11.5f, Hx.BRIGHT)
+        val view = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(term("> download ModSyncUpdate.apk", 11.5f, Hx.DIM))
+            addView(bar)
+            addView(sizeText)
+            addView(term(tr("> selesai → layar \"Install\" dari Android muncul. Data & pengaturan aman.",
+                "> when done, Android's \"Install\" screen opens. Data & settings are kept."), 10.5f, Hx.DIM).apply { setPadding(0, px(8), 0, 0) })
+        }
+        var cancelled = false
+        val dlg = CmdDialog(this)
+            .setTitle("app_update · build ${info.build}")
+            .setRawView(view)
+            .setCancelable(false)
+            .setPositiveButton(tr("Batal", "Cancel")) { _, _ -> cancelled = true }
+            .show()
+        fun mb(b: Long) = "%.1f".format(Lang.locale, b / 1048576.0)
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    Result.success(AppUpdate.download(this@MainActivity, info) { done, total ->
+                        if (cancelled) throw java.util.concurrent.CancellationException()
+                        val f = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
+                        val n = (f * 24).toInt()
+                        runOnUiThread {
+                            bar.text = "[" + "█".repeat(n) + "·".repeat(24 - n) + "]"
+                            sizeText.text = "${mb(done)} / ${mb(total)} MB · ${(f * 100).toInt()}%"
+                        }
+                    })
+                } catch (e: Throwable) {
+                    Result.failure(e)
+                }
+            }
+            dlg.dismiss()
+            if (cancelled || isFinishing) return@launch
+            result.onSuccess { apk ->
+                AppLog.i("APK build ${info.build} di-download (${apk.length()} byte), buka installer")
+                try { AppUpdate.install(this@MainActivity, apk) } catch (e: Exception) {
+                    AppLog.e("Gagal buka installer", e); toast(e.message ?: "error")
+                }
+            }.onFailure { e ->
+                AppLog.e("Download update aplikasi gagal", e)
+                CmdDialog(this@MainActivity).setTitle(tr("Download gagal", "Download failed"))
+                    .setMessage((e.message ?: e.toString()) + tr("\n\nCoba lagi, atau download manual dari GitHub.", "\n\nTry again, or download it manually from GitHub."))
+                    .setNeutralButton("GitHub") { _, _ -> openUrl("https://github.com/ronaldoyosua2-droid/rimworld-mod-updater/releases/latest") }
+                    .setPositiveButton("OK", null).show()
             }
         }
     }
@@ -1906,6 +2028,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        // cek build baru di GitHub (paling sering tiap 10 menit)
+        if (System.currentTimeMillis() - lastUpdateCheck > 10 * 60_000L) checkAppUpdate(manual = false)
         // kembali ke aplikasi (mis. dari Zomdroid): cek folder mod, mod baru langsung muncul
         if (!busy && System.currentTimeMillis() - lastRescan > 5000) lifecycleScope.launch { rescanFolders() }
     }
@@ -2054,9 +2178,19 @@ class MainActivity : AppCompatActivity() {
         val info = term("", 10f, Hx.DIM).apply { setPadding(0, px(6), 0, 0) }
         val results = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val pager = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(0, px(10), 0, px(4)) }
+        // riwayat pencarian (maks. 15, per game, hanya di HP)
+        val histPrefs = getSharedPreferences("settings", MODE_PRIVATE)
+        val histKey = "searchHistory_${game.key}"
+        fun history(): MutableList<String> = histPrefs.getString(histKey, "").orEmpty().split('\n').filter { it.isNotBlank() }.toMutableList()
+        fun saveHistory(l: List<String>) = histPrefs.edit().putString(histKey, l.take(15).joinToString("\n")).apply()
+        val histBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            background = boxBg(0xFF04100A.toInt(), Hx.DARK, 2)
+        }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(input); addView(chips); addView(info); addView(results); addView(pager)
+            addView(input); addView(histBox); addView(chips); addView(info); addView(results); addView(pager)
         }
         fun chip(text: String, on: Boolean, amber: Boolean = false, click: () -> Unit) = TextView(this).apply {
             this.text = text
@@ -2144,11 +2278,50 @@ class MainActivity : AppCompatActivity() {
         }
         fun doSearch() {
             query = input.text.toString().trim()
+            if (query.isNotEmpty()) saveHistory(listOf(query) + history().filter { !it.equals(query, ignoreCase = true) })
+            histBox.visibility = View.GONE
+            input.clearFocus()
             page = 1
             (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).hideSoftInputFromWindow(input.windowToken, 0)
             load()
         }
         input.setOnEditorActionListener { _, _, _ -> doSearch(); true }
+        lateinit var renderHistory: () -> Unit
+        renderHistory = {
+            histBox.removeAllViews()
+            val typed = input.text.toString().trim()
+            val all = history()
+            val shown = all.filter { typed.isEmpty() || (it.contains(typed, ignoreCase = true) && !it.equals(typed, ignoreCase = true)) }
+            if (!input.hasFocus() || shown.isEmpty()) histBox.visibility = View.GONE else {
+                histBox.visibility = View.VISIBLE
+                if (typed.isEmpty()) histBox.addView(term(tr("pencarian terakhir", "recent searches"), 9.5f, Hx.DIM).apply { setPadding(px(10), px(6), px(10), px(2)) })
+                shown.forEach { q ->
+                    histBox.addView(LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        addView(term("⟲ $q", 11.5f, Hx.GREEN).apply {
+                            setPadding(px(10), px(8), px(6), px(8))
+                            setOnClickListener { input.setText(q); input.setSelection(q.length); doSearch() }
+                        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                        addView(term("✕", 12f, Hx.DIM).apply {
+                            setPadding(px(12), px(8), px(10), px(8))
+                            setOnClickListener { saveHistory(history().filter { it != q }); renderHistory() }
+                        })
+                    })
+                }
+                if (typed.isEmpty()) histBox.addView(term(tr("hapus riwayat", "clear history"), 10.5f, Hx.AMBER).apply {
+                    gravity = Gravity.END
+                    setPadding(px(10), px(6), px(10), px(8))
+                    setOnClickListener { saveHistory(emptyList()); renderHistory() }
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            }
+        }
+        input.setOnFocusChangeListener { _, _ -> renderHistory() }
+        input.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(e: android.text.Editable?) { renderHistory() }
+        })
         dialog = CmdDialog(this)
             .setTitle("workshop_search --game ${game.key}")
             .setView(box)
@@ -2240,11 +2413,32 @@ class MainActivity : AppCompatActivity() {
                 else try { WorkshopApi.collectionChildren(d.id) } catch (e: Exception) { AppLog.w("Cek koleksi ${d.id} gagal: ${e.message}"); null }
             }
             if (kids != null) { confirmCollection(d, kids); return@launch }
+            if (WorkshopApi.hasNoContent(d)) {
+                CmdDialog(this@MainActivity)
+                    .setTitle("install \"${d.title ?: d.id}\"")
+                    .setMessage(tr("Ini koleksi/paket berisi mod lain, tapi daftar isinya tidak bisa dibaca sekarang (Steam sibuk?). Coba lagi sebentar lagi, atau buka di Workshop dan pasang mod-nya satu per satu.",
+                        "This is a collection/pack of other mods, but its list couldn't be read right now (Steam busy?). Try again shortly, or open it on the Workshop and install its mods one by one."))
+                    .setNeutralButton(tr("Buka Workshop", "Open Workshop")) { _, _ -> openUrl("https://steamcommunity.com/sharedfiles/filedetails/?id=${d.id}") }
+                    .setPositiveButton("OK", null)
+                    .show()
+                return@launch
+            }
             toast(tr("Memeriksa mod yang dibutuhkan…", "Checking required mods…"))
             val req = withContext(Dispatchers.IO) {
                 try {
                     val ids = WorkshopSearch.requiredItems(d.id).filter { !isInstalled(it) }
-                    if (ids.isEmpty()) emptyList() else WorkshopApi.getDetails(ids).values.filter { it.ok }
+                    val found = if (ids.isEmpty()) emptyList() else WorkshopApi.getDetails(ids).values.filter { it.ok }
+                    // koleksi di Required items → ganti dengan isinya (koleksi sendiri tidak bisa di-download)
+                    val packs = found.filter { WorkshopApi.hasNoContent(it) }
+                    if (packs.isEmpty()) found else {
+                        val inner = packs.flatMap { p ->
+                            (try { WorkshopApi.collectionChildren(p.id) } catch (_: Exception) { null }).orEmpty().also {
+                                AppLog.i("Required item ${p.id} (${p.title}) adalah koleksi: ${it.size} mod")
+                            }
+                        }.distinct().filter { it != d.id && !isInstalled(it) && found.none { f -> f.id == it } }
+                        found.filter { !WorkshopApi.hasNoContent(it) } +
+                            (if (inner.isEmpty()) emptyList() else WorkshopApi.getDetails(inner).values.filter { it.ok && !WorkshopApi.hasNoContent(it) })
+                    }
                 } catch (e: Exception) {
                     AppLog.w("Cek Required items gagal: ${e.message}"); emptyList()
                 }
@@ -2356,8 +2550,7 @@ class MainActivity : AppCompatActivity() {
                 panel.title(name)
                 AppLog.i("Install ${d.id} ($name) ke $rootUri [${i + 1}/${list.size}]")
                 // pengaman: koleksi tidak pernah di-download langsung (memori habis → crash)
-                val isCollection = WorkshopApi.hasNoContent(d) &&
-                    withContext(Dispatchers.IO) { try { WorkshopApi.collectionChildren(d.id) } catch (_: Exception) { null } } != null
+                val isCollection = WorkshopApi.hasNoContent(d)
                 if (isCollection) {
                     states[i] = name to ProgressPanel.ItemState.FAILED
                     panel.log("SKIP", tr("$name adalah koleksi: pasang lewat [+] INSTALL", "$name is a collection: install it via [+] INSTALL"), error = true)
@@ -2394,7 +2587,8 @@ class MainActivity : AppCompatActivity() {
                     panel.log("DONE", "$name → ${written.joinToString()}", "✓")
                 } catch (e: Exception) {
                     AppLog.e("Install ${d.id} gagal" + if (SteamManager.anonymous) " (anonymous)" else "", e)
-                    if (SteamManager.anonymous) toast(tr("Install gagal dalam mode anonymous. Tekan LOGIN lalu coba lagi.", "Install failed in anonymous mode. Tap LOGIN and try again."))
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    if (SteamManager.anonymous && e !is SteamManager.CollectionException) toast(tr("Install gagal dalam mode anonymous. Tekan LOGIN lalu coba lagi.", "Install failed in anonymous mode. Tap LOGIN and try again."))
                     states[i] = name to ProgressPanel.ItemState.FAILED
                     panel.log("FAIL", "$name: ${e.message}", error = true)
                 }
