@@ -33,6 +33,12 @@ object WorkshopSearch {
         return Regex("""filedetails/\?id=(\d{6,})""").findAll(part).map { it.groupValues[1] }.filter { it != id }.distinct().toList()
     }
 
+    /** Isi koleksi Workshop [id] dari halamannya (cadangan kalau Web API gagal). */
+    fun collectionItems(id: String): List<String> {
+        val html = get("https://steamcommunity.com/sharedfiles/filedetails/?id=$id")
+        return Regex("""id="sharedfile_(\d{6,})"""").findAll(html).map { it.groupValues[1] }.filter { it != id }.distinct().toList()
+    }
+
     /** Satu halaman hasil Workshop: ID item (urut) dan jumlah total item (0 = tidak diketahui). */
     data class Page(val ids: List<String>, val total: Int)
 

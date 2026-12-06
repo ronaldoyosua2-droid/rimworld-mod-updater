@@ -1,3 +1,4 @@
-- 🐛 **Fixed: crash when installing a Workshop collection** (e.g. "LFS Mods"). The app used to download every mod of the collection at once and ran out of memory.
-- 📚 **Collections are now opened first** — you see the list of mods inside, already-installed ones are unticked, and the rest install **one by one** (mod 5/26…). If one fails, the others still continue.
-- 🔗 Pasting a collection link in **[+] LINK/ID** adds the mods inside it instead of the collection itself.
+- 🐛 **Fixed: crash on Workshop collections, for real this time** (e.g. "LFS Mods", "Genesis" packs). Each mod now downloads only its own files, and a collection is never downloaded as one big item.
+- 📚 Collections found in **Required items** are replaced by the mods inside them, so they install one by one.
+- ⟳ **Update the app from inside the app** — when a new build is out, a yellow box shows what's new with an **UPDATE** button: it downloads the APK and opens Android's installer. Also in ☰ → **check app update**.
+- 🔍 **Search history in [+] INSTALL** — tap the search box to see your last 15 searches (per game); tap one to search again, ✕ to remove it.
