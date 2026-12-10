@@ -650,7 +650,11 @@ object SteamManager {
         if (det != null && det.ok && WorkshopApi.hasNoContent(det)) {
             throw CollectionException(workshopId)
         }
-        val ugc = details?.contentId?.toULongOrNull()?.toLong()?.takeIf { it != 0L }
+        // Anonymous: jalur UGC (lancar untuk mod publik). Akun: jalur Published File, karena jalur UGC
+        // menanyakan RemoteStorage dulu dan permintaan itu bisa tidak dijawab (timeout 10 dtk) untuk mod hidden.
+        // Koleksi sudah diblokir di atas, jadi Published File tidak akan men-download isi koleksi.
+        val ugc = if (!anonymous) null else details?.contentId?.toULongOrNull()?.toLong()?.takeIf { it != 0L }
+        AppLog.i("Download $workshopId lewat ${if (ugc != null) "UGC (anonymous)" else "Published File (${if (anonymous) "anonymous" else "akun"})"}")
 
         try {
             dd.add(
