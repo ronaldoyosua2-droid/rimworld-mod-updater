@@ -30,11 +30,14 @@ object StatusKind {
     private val suspect = listOf("ID kemungkinan salah", "ID probably wrong", "ID Workshop belum pasti", "Workshop ID uncertain")
     private val ok = listOf("Terbaru", "Berhasil", "Sudah", "Terpasang", "Up to date", "Updated", "Already", "Installed")
     private val unchecked = setOf("Belum dicek", "Not checked")
+    private val hidden = listOf("Belum publik di Workshop", "Not public on the Workshop")
 
     fun isFailed(s: String) = failed.any { s.startsWith(it) }
     fun isOk(s: String) = ok.any { s.startsWith(it) }
     fun isUnchecked(s: String) = s in unchecked
     fun isSuspect(s: String) = suspect.any { s.startsWith(it) }
+    /** Mod alpha / hidden: tidak ada di Workshop publik, tapi file-nya ada di HP. */
+    fun isHidden(s: String) = hidden.any { s.startsWith(it) }
 }
 
 /**
@@ -52,6 +55,7 @@ object StatusText {
             "Workshop ID not found: no search results. Long-press the title → Search Steam Workshop.",
         "ID Workshop belum ketemu: {0} hasil dicek, isinya tidak cocok. Tekan lama judul → Cari di Workshop." to
             "Workshop ID not found: {0} results checked, contents don't match. Long-press the title → Search Steam Workshop.",
+        "Belum publik di Workshop · file lokal tetap dipakai" to "Not public on the Workshop · local files kept",
         "Error: mod tidak ditemukan di Workshop (dihapus/privat?)" to "Error: mod not found on the Workshop (removed/private?)",
         "Error: ini bukan mod {0}" to "Error: this is not a {0} mod",
         "Terbaru ✓ (isi sama dengan Workshop)" to "Up to date ✓ (same contents as Workshop)",

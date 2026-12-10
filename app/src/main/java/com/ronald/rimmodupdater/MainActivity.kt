@@ -73,6 +73,7 @@ class MainActivity : AppCompatActivity() {
         set(v) = uiPrefs.edit().putString("sortMode", v).apply()
 
     private fun kindOf(m: ModEntry) = when {
+        StatusKind.isHidden(m.status) -> "hidden"
         StatusKind.isFailed(m.status) -> "error"
         m.updateAvailable -> "update"
         StatusKind.isOk(m.status) -> "ok"
@@ -85,7 +86,7 @@ class MainActivity : AppCompatActivity() {
         else -> kindOf(m) == k
     }
 
-    private val kindLabels get() = listOf("all" to "ALL", "error" to "✗ ERROR", "update" to "!! UPDATE", "ok" to "✓ OK", "new" to "NEW")
+    private val kindLabels get() = listOf("all" to "ALL", "error" to "✗ ERROR", "update" to "!! UPDATE", "ok" to "✓ OK", "hidden" to "🔒 HIDDEN", "new" to "NEW")
     private val sortLabels get() = listOf(
         "status" to tr("status — merah dulu", "status — red first"),
         "nameAsc" to "name A → Z",
@@ -112,7 +113,7 @@ class MainActivity : AppCompatActivity() {
             chipRow.removeAllViews()
             kindLabels.forEach { (key, label) ->
                 val n = all.count { matchesKind(it, key) }
-                val c = when (key) { "error" -> Hx.RED; "update" -> Hx.AMBER; else -> Hx.GREEN }
+                val c = when (key) { "error" -> Hx.RED; "update", "hidden" -> Hx.AMBER; else -> Hx.GREEN }
                 chipRow.addView(TextView(this).apply {
                     text = "$label $n"
                     textSize = 9.5f
@@ -219,6 +220,17 @@ class MainActivity : AppCompatActivity() {
 
     private val pickZip = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) addFromZips(uris)
+    }
+
+    /** Mod yang sedang di-REPLACE (dipilih sebelum membuka pemilih file). */
+    private var replaceTarget: ModEntry? = null
+    private val pickReplaceZip = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val m = replaceTarget
+        if (uri != null && m != null) doReplace(m, uri, zip = true)
+    }
+    private val pickReplaceFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        val m = replaceTarget
+        if (uri != null && m != null) doReplace(m, uri, zip = false)
     }
 
     private var afterOutputPicked: (() -> Unit)? = null
@@ -1255,6 +1267,11 @@ class MainActivity : AppCompatActivity() {
         sb.append(hl("> last_scan  : ", if (scanT > 0) fmtMs(scanT) else "never", if (scanT > 0) " · $scanN mods" else ""))
         sb.append("\n")
         sb.append(hl("> last_update: ", if (updT > 0) fmtMs(updT) else "never", if (updT > 0) " · $updN mods" else ""))
+        val hiddenN = visible.count { StatusKind.isHidden(it.status) }
+        if (hiddenN > 0) {
+            sb.append("\n")
+            sb.append(hl("> hidden     : ", "🔒 $hiddenN mods", tr(" belum publik di Workshop", " not public on the Workshop")))
+        }
         summaryText.text = sb
     }
 
@@ -1349,13 +1366,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun severity(m: ModEntry) = when {
         isFailed(m) -> 0
-        m.updateAvailable -> 1
+        m.updateAvailable || StatusKind.isHidden(m.status) -> 1
         else -> 2
     }
 
     private fun modCard(m: ModEntry): ScanReveal {
+        val hidden = StatusKind.isHidden(m.status)
         val accent = when {
-            m.updateAvailable -> Hx.AMBER
+            m.updateAvailable || hidden -> Hx.AMBER
             StatusKind.isFailed(m.status) -> Hx.RED
             else -> Hx.GREEN
         }
@@ -1388,10 +1406,13 @@ class MainActivity : AppCompatActivity() {
             "\nmod_folder: ${m.subPath.ifBlank { "-" }}" + (m.remoteTitle?.let { "\nworkshop_item: $it" } ?: "")
         } else ""
         box.addView(term(
-            "id:${m.workshopId.ifBlank { "?" }} · src:$src$size\nworkshop_updated: ${fmt(m.remoteTime)}\nlocal_version: $ver$extra",
+            "id:${m.workshopId.ifBlank { "?" }} · src:$src$size\n" +
+                (if (hidden) tr("workshop: 🔒 belum publik (alpha / hidden)", "workshop: 🔒 not public (alpha / hidden)")
+                else "workshop_updated: ${fmt(m.remoteTime)}\nlocal_version: $ver") + extra,
             10.5f, Hx.DIM,
         ).apply { setLineSpacing(px(2).toFloat(), 1f); setPadding(0, px(4), 0, 0) })
         val statusText = when {
+            hidden -> "🔒 " + StatusText.localize(m.status) + tr("\n   dicek ulang tiap SCAN UPDATE · tidak ikut UPDATE ALL", "\n   re-checked on every SCAN UPDATE · skipped by UPDATE ALL")
             m.updateAvailable -> "!! " + StatusText.localize(m.status)
             StatusKind.isOk(m.status) -> "✓ " + StatusText.localize(m.status)
             StatusKind.isFailed(m.status) -> "✗ " + StatusText.localize(m.status)
@@ -1404,6 +1425,7 @@ class MainActivity : AppCompatActivity() {
                 hl("last_update: ", "never", tr(" (belum pernah diupdate lewat app)", " (not updated by the app yet)"))
             // warna & kecepatan cahaya ikut status: merah cepat ⚠, kuning normal, hijau lambat
             val hudMode = when {
+                hidden -> HudBox.Mode.UPDATE
                 StatusKind.isFailed(m.status) -> HudBox.Mode.DANGER
                 m.updateAvailable -> HudBox.Mode.UPDATE
                 StatusKind.isOk(m.status) -> HudBox.Mode.OK
@@ -1419,15 +1441,18 @@ class MainActivity : AppCompatActivity() {
             Hx.glow(this, accent, 8f)
         })
         val label = if (m.sourceType == "none") "DOWNLOAD" else "UPDATE"
-        val bUpdate = button(label, small = true) { updateMods(listOf(m)) }.apply {
-            isEnabled = !busy && m.workshopId.isNotBlank() && !StatusKind.isSuspect(m.status) && (m.updateAvailable || m.sourceType == "none" || m.installedVersion.isEmpty())
+        // mod alpha/hidden (RimWorld, folder): tombol REPLACE ganti UPDATE
+        val canReplace = hidden && m.game == Game.RIMWORLD.key && m.sourceType == "folder"
+        val bUpdate = if (canReplace) button("REPLACE", small = true) { askReplace(m) }.apply { isEnabled = !busy }
+        else button(label, small = true) { updateMods(listOf(m)) }.apply {
+            isEnabled = !busy && !hidden && m.workshopId.isNotBlank() && !StatusKind.isSuspect(m.status) && (m.updateAvailable || m.sourceType == "none" || m.installedVersion.isEmpty())
         }
         val bForce = button("FORCE", small = true) {
             CmdDialog(this).setTitle(tr("Download ulang?", "Download again?"))
                 .setMessage(tr("Download ulang ${m.displayName} dari Workshop walaupun sudah terbaru?", "Download ${m.displayName} from the Workshop again even though it's up to date?"))
                 .setPositiveButton("Ya") { _, _ -> updateMods(listOf(m)) }
                 .setNegativeButton(tr("Batal", "Cancel"), null).show()
-        }.apply { isEnabled = !busy && m.workshopId.isNotBlank() && !StatusKind.isSuspect(m.status) }
+        }.apply { isEnabled = !busy && !hidden && m.workshopId.isNotBlank() && !StatusKind.isSuspect(m.status) }
         val needSearch = m.game == Game.ZOMBOID.key && m.sourceType == "folder" && (m.workshopId.isBlank() || StatusKind.isSuspect(m.status))
         val bId = button(if (needSearch) "FIND ID" else "EDIT ID", small = true) {
             if (needSearch) {
@@ -1503,10 +1528,101 @@ class MainActivity : AppCompatActivity() {
         }
         if (m.game == Game.ZOMBOID.key && m.sourceType == "folder") items += tr("Cari ID otomatis lagi", "Auto-find ID again") to { reverifyIds(listOf(m)) }
         items += tr("Isi / ubah ID Workshop", "Set / change Workshop ID") to { askEditId(m) }
+        if (m.game == Game.RIMWORLD.key && m.sourceType == "folder") items += tr("REPLACE: ganti isi dari zip / folder", "REPLACE: replace contents from zip / folder") to { askReplace(m) }
         CmdDialog(this)
             .setTitle(m.displayName)
             .setItems(items.map { "> " + it.first }.toTypedArray()) { _, i -> items[i].second() }
             .show()
+    }
+
+    // ------------------------------------------------------------------ REPLACE
+
+    private fun askReplace(m: ModEntry) {
+        if (busy) return
+        replaceTarget = m
+        CmdDialog(this)
+            .setTitle("REPLACE · ${m.displayName}")
+            .setMessage(tr("Ganti isi mod ini dengan versi baru dari HP (mis. dari Discord pembuatnya).\nFolder lama diganti di tempat yang sama, tidak ada folder dobel.",
+                "Replace this mod's contents with a new version from your phone (e.g. from the author's Discord).\nThe old folder is replaced in place, no duplicate folders."))
+            .setItems(arrayOf(tr("File zip", "Zip file"), tr("Folder", "Folder"))) { _, i ->
+                if (i == 0) pickReplaceZip.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
+                else pickReplaceFolder.launch(null)
+            }
+            .show()
+    }
+
+    private fun doReplace(m: ModEntry, uri: Uri, zip: Boolean) {
+        lifecycleScope.launch {
+            toast(tr("Membaca mod baru…", "Reading the new mod…"))
+            val prep = withContext(Dispatchers.IO) {
+                try {
+                    val base = if (zip) ModReplace.fromZip(this@MainActivity, uri) else ModReplace.fromTree(this@MainActivity, uri)
+                    val root = ModReplace.findModRoot(base)
+                        ?: throw Exception(tr("Tidak ada About/About.xml di dalamnya: ini bukan mod RimWorld.", "No About/About.xml inside: this isn't a RimWorld mod."))
+                    val target = ModFiles.locateFolder(this@MainActivity, m)
+                        ?: throw Exception(tr("Folder mod lama tidak ditemukan. SCAN UPDATE dulu.", "The old mod folder wasn't found. Run SCAN UPDATE first."))
+                    Result.success(Triple(root, target, ModReplace.packageIdOf(root) to ModReplace.packageIdOf(this@MainActivity, target)))
+                } catch (e: Exception) {
+                    Result.failure(e)
+                }
+            }
+            prep.onFailure { e ->
+                AppLog.e("REPLACE ${m.displayName} gagal disiapkan", e)
+                CmdDialog(this@MainActivity).setTitle(tr("REPLACE dibatalkan", "REPLACE cancelled")).setMessage(e.message ?: e.toString()).setPositiveButton("OK", null).show()
+            }
+            val (root, target, ids) = prep.getOrNull() ?: return@launch
+            val (newPkg, oldPkg) = ids
+            if (newPkg != null && oldPkg != null && newPkg != oldPkg) {
+                CmdDialog(this@MainActivity)
+                    .setTitle(tr("Mod berbeda!", "Different mod!"))
+                    .setMessage(tr("File yang dipilih adalah mod lain:\n  baru: $newPkg\n  lama: $oldPkg\n\nTidak ada yang diganti.", "The chosen files are a different mod:\n  new: $newPkg\n  old: $oldPkg\n\nNothing was replaced."))
+                    .setPositiveButton("OK", null).show()
+                return@launch
+            }
+            CmdDialog(this@MainActivity)
+                .setTitle("REPLACE · ${m.displayName}?")
+                .setMessage(tr("Folder \"${target.name}\" akan dikosongkan lalu diisi versi baru (${newPkg ?: "packageId ?"}).", "Folder \"${target.name}\" will be emptied and filled with the new version (${newPkg ?: "packageId ?"})."))
+                .setNegativeButton(tr("Batal", "Cancel"), null)
+                .setPositiveButton("REPLACE") { _, _ -> runReplace(m, root, target, newPkg) }
+                .show()
+        }
+    }
+
+    private fun runReplace(m: ModEntry, root: File, target: DocumentFile, pkg: String?) = job {
+        setBusy(true, "REPLACE")
+        panel.start("REPLACE", m.displayName, tr("SALIN", "COPY"))
+        try {
+            var files = 0
+            withContext(Dispatchers.IO) {
+                ModFiles.replaceFolder(this@MainActivity, target, root, { msg -> runOnUiThread { panel.log("COPY", msg) } }) { done, total, _, _ ->
+                    files = total
+                    runOnUiThread { panel.fraction(done.toFloat() / total.coerceAtLeast(1)) }
+                }
+            }
+            m.lastUpdated = System.currentTimeMillis()
+            m.lastUpdatedFiles = files
+            store.save(mods)
+            AppLog.i("REPLACE ${m.displayName}: $files file dari pilihan pengguna ke ${target.name}")
+            // salinan lain dengan packageId sama di folder Mods?
+            val dups = if (pkg == null) emptyList() else withContext(Dispatchers.IO) {
+                try { target.parentFile?.let { ModReplace.duplicates(this@MainActivity, it, pkg, target.name ?: "") }.orEmpty() } catch (_: Exception) { emptyList() }
+            }
+            panel.fraction(1f)
+            panel.log("DONE", tr("Diganti ✓ ($files file)", "Replaced ✓ ($files files)"), ok = "OK")
+            renderList()
+            if (dups.isNotEmpty()) CmdDialog(this@MainActivity)
+                .setTitle(tr("Ada salinan dobel", "Duplicate copies found"))
+                .setMessage(tr("Folder lain dengan mod yang sama ($pkg):\n" + dups.joinToString("\n") { "  • $it" } + "\n\nRimWorld bisa bermasalah kalau ada dua. Hapus salah satunya.",
+                    "Other folders with the same mod ($pkg):\n" + dups.joinToString("\n") { "  • $it" } + "\n\nRimWorld may misbehave with two copies. Delete one of them."))
+                .setPositiveButton("OK", null).show()
+            else toast(tr("${m.displayName} diganti ✓", "${m.displayName} replaced ✓"))
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            AppLog.e("REPLACE ${m.displayName} gagal", e)
+            panel.log("ERR", e.message ?: e.toString(), error = true)
+        } finally {
+            setBusy(false)
+        }
     }
 
     // ------------------------------------------------------------------ hapus mod
@@ -2628,6 +2744,11 @@ class MainActivity : AppCompatActivity() {
                 targets.forEach { m ->
                     val d = details[m.workshopId]
                     when {
+                        (d == null || !d.ok) && (m.sourceType == "folder" || m.sourceType == "zip") -> {
+                            // file mod ada di HP, tapi tidak publik di Workshop (alpha / hidden): bukan error
+                            m.status = tr("Belum publik di Workshop · file lokal tetap dipakai", "Not public on the Workshop · local files kept")
+                            m.updateAvailable = false
+                        }
                         d == null || !d.ok -> {
                             m.status = tr("Error: mod tidak ditemukan di Workshop (dihapus/privat?)", "Error: mod not found on the Workshop (removed/private?)")
                             m.updateAvailable = false
