@@ -43,6 +43,8 @@ data class ModEntry(
     var lastUpdatedFiles: Int = 0,
     /** Baru ditemukan saat folder dibaca ulang (label NEW sampai dicek). */
     var isNew: Boolean = false,
+    /** Mod tidak publik di Workshop (alpha / hidden / private): ditandai pink. */
+    var isPrivate: Boolean = false,
 ) {
     /** Zomboid: satu item Workshop bisa berisi banyak mod, jadi tampilkan nama mod lokal. */
     val displayName: String
@@ -71,6 +73,7 @@ data class ModEntry(
         put("lastUpdated", lastUpdated)
         put("lastUpdatedFiles", lastUpdatedFiles)
         put("isNew", isNew)
+        put("isPrivate", isPrivate)
     }
 
     companion object {
@@ -97,6 +100,7 @@ data class ModEntry(
             lastUpdated = o.optLong("lastUpdated"),
             lastUpdatedFiles = o.optInt("lastUpdatedFiles"),
             isNew = o.optBoolean("isNew"),
+            isPrivate = o.optBoolean("isPrivate"),
         )
     }
 }

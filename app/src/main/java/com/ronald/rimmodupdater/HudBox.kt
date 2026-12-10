@@ -30,6 +30,7 @@ class HudBox(
         UPDATE(Hx.AMBER, 2000, false),
         OK(Hx.GREEN, 3000, false),
         DANGER(Hx.RED, 1200, true),
+        PRIVATE(Hx.PINK, 2000, false),
     }
 
     var mode: Mode = mode

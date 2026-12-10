@@ -65,7 +65,7 @@ class MainActivity : AppCompatActivity() {
     private val uiPrefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
     /** Filter status: all / error / update / ok / new. */
     private var filterKind: String
-        get() = uiPrefs.getString("filterKind", "all") ?: "all"
+        get() = (uiPrefs.getString("filterKind", "all") ?: "all").let { if (it == "hidden") "private" else it }
         set(v) = uiPrefs.edit().putString("filterKind", v).apply()
     /** Urutan: status / nameAsc / nameDesc / lastUpd / wsUpd / size / added. */
     private var sortMode: String
@@ -73,20 +73,24 @@ class MainActivity : AppCompatActivity() {
         set(v) = uiPrefs.edit().putString("sortMode", v).apply()
 
     private fun kindOf(m: ModEntry) = when {
-        StatusKind.isHidden(m.status) -> "hidden"
+        isPrivateMod(m) -> "private"
         StatusKind.isFailed(m.status) -> "error"
         m.updateAvailable -> "update"
         StatusKind.isOk(m.status) -> "ok"
         else -> "other"
     }
 
+    /** Mod tidak publik di Workshop: terbaca lewat akun (isPrivate) atau tanpa akses (status 🔒). */
+    private fun isPrivateMod(m: ModEntry) = m.isPrivate || StatusKind.isHidden(m.status)
+
     private fun matchesKind(m: ModEntry, k: String) = when (k) {
         "all" -> true
+        "private" -> isPrivateMod(m)
         "new" -> m.isNew
         else -> kindOf(m) == k
     }
 
-    private val kindLabels get() = listOf("all" to "ALL", "error" to "✗ ERROR", "update" to "!! UPDATE", "ok" to "✓ OK", "hidden" to "🔒 HIDDEN", "new" to "NEW")
+    private val kindLabels get() = listOf("all" to "ALL", "error" to "✗ ERROR", "update" to "!! UPDATE", "ok" to "✓ OK", "private" to "🔒 PRIVATE", "new" to "NEW")
     private val sortLabels get() = listOf(
         "status" to tr("status — merah dulu", "status — red first"),
         "nameAsc" to "name A → Z",
@@ -113,7 +117,7 @@ class MainActivity : AppCompatActivity() {
             chipRow.removeAllViews()
             kindLabels.forEach { (key, label) ->
                 val n = all.count { matchesKind(it, key) }
-                val c = when (key) { "error" -> Hx.RED; "update", "hidden" -> Hx.AMBER; else -> Hx.GREEN }
+                val c = when (key) { "error" -> Hx.RED; "update" -> Hx.AMBER; "private" -> Hx.PINK; else -> Hx.GREEN }
                 chipRow.addView(TextView(this).apply {
                     text = "$label $n"
                     textSize = 9.5f
@@ -266,6 +270,8 @@ class MainActivity : AppCompatActivity() {
         buildUi()
         refreshSteamStatus()
         renderList()
+        // dibuka lewat Share link Workshop (setelah animasi pembuka)
+        if (savedInstanceState == null) ui.postDelayed({ handleShared(intent) }, 1800)
         AppLog.takeLastCrash()?.let { crash ->
             CmdDialog(this)
                 .setTitle(tr("Aplikasi sempat crash", "The app crashed"))
@@ -994,6 +1000,53 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleShared(intent)
+    }
+
+    /** Link Workshop yang di-Share ke aplikasi → dialog install, atau UPDATE kalau sudah terpasang. */
+    private fun handleShared(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND) return
+        val text = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
+        intent.action = null // jangan diproses dua kali (mis. saat layar diputar)
+        val id = if ("steamcommunity.com" in text || "steampowered.com" in text || text.trim().all { it.isDigit() }) WorkshopApi.parseId(text) else null
+        if (id == null) {
+            toast(tr("Link bukan link Steam Workshop", "Not a Steam Workshop link"))
+            return
+        }
+        if (busy) { toast(tr("Tunggu proses selesai dulu", "Wait for the current task to finish")); return }
+        AppLog.i("Link dibagikan ke aplikasi: $id")
+        lifecycleScope.launch {
+            toast(tr("Membaca mod $id…", "Reading mod $id…"))
+            var d = withContext(Dispatchers.IO) { try { WorkshopApi.getDetails(listOf(id))[id] } catch (_: Exception) { null } }
+            if (d?.ok != true && SteamManager.loggedIn && !SteamManager.anonymous) {
+                d = SteamManager.accountDetails(game.appId, listOf(id))[id]?.takeIf { it.ok } ?: d
+            }
+            if (d == null || !d.ok) {
+                CmdDialog(this@MainActivity).setTitle(tr("Mod tidak bisa dibaca", "Can't read this mod"))
+                    .setMessage(tr("Mod $id tidak publik di Workshop atau sudah dihapus." + (if (SteamManager.anonymous) "\n\nKalau akun Steam-mu bisa membukanya, tekan LOGIN lalu share link-nya lagi." else ""),
+                        "Mod $id isn't public on the Workshop or was removed." + (if (SteamManager.anonymous) "\n\nIf your Steam account can open it, tap LOGIN and share the link again." else "")))
+                    .setPositiveButton("OK", null).show()
+                return@launch
+            }
+            // pindah game kalau link-nya untuk game lain
+            Game.values().firstOrNull { it.appId == d.appId }?.let { g -> if (g != game) switchGame(g) }
+            val have = mods.firstOrNull { it.game == game.key && it.workshopId == id && it.sourceType != "none" }
+            if (have != null) {
+                CmdDialog(this@MainActivity)
+                    .setTitle(have.displayName)
+                    .setMessage(tr("Mod ini sudah terpasang. Download ulang / update sekarang?", "This mod is already installed. Download again / update now?"))
+                    .setNegativeButton(tr("Batal", "Cancel"), null)
+                    .setPositiveButton("UPDATE") { _, _ -> updateMods(listOf(have)) }
+                    .show()
+            } else {
+                confirmInstall(d)
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ app update
 
     private lateinit var updateBanner: LinearLayout
@@ -1020,11 +1073,55 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private var whatsNewShown = false
+
+    /** Sekali setelah update (build naik): jendela What's new dari rilis GitHub build ini. */
+    private fun showWhatsNewOnce() {
+        if (whatsNewShown) return
+        val prefs = getSharedPreferences("settings", MODE_PRIVATE)
+        val seen = prefs.getInt("lastSeenBuild", 0)
+        val now = BuildConfig.VERSION_CODE
+        if (seen >= now) return
+        // instal pertama (belum ada mod tersimpan): tidak ada yang "baru"
+        if (seen == 0 && mods.isEmpty()) { prefs.edit().putInt("lastSeenBuild", now).apply(); return }
+        whatsNewShown = true
+        lifecycleScope.launch {
+            val notes = withContext(Dispatchers.IO) { AppUpdate.notesOf(now) }
+            if (isFinishing) return@launch
+            if (notes == null) { whatsNewShown = false; return@launch } // offline: coba lagi saat dibuka berikutnya
+            prefs.edit().putInt("lastSeenBuild", now).apply()
+            if (notes.isEmpty) return@launch
+            val body = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                fun section(title: String, color: Int, items: List<String>) {
+                    if (items.isEmpty()) return
+                    addView(term(title, 12.5f, color, bold = true).apply { setPadding(0, px(8), 0, px(2)) })
+                    items.forEach { n ->
+                        addView(term("• " + n.removePrefix("✨").removePrefix("🐛").trim(), 11.5f, Hx.BRIGHT).apply {
+                            setPadding(0, px(4), 0, 0); setLineSpacing(px(2).toFloat(), 1f)
+                        })
+                    }
+                }
+                section("✨ NEW", Hx.GREEN, notes.new)
+                section("🐛 FIXED", Hx.AMBER, notes.fixed)
+                addView(term(if (seen > 0) "> build $seen → $now" else "> build $now", 10.5f, Hx.DIM).apply { setPadding(0, px(12), 0, 0) })
+            }
+            AppLog.i("What's new ditampilkan: build $seen → $now")
+            CmdDialog(this@MainActivity)
+                .setTitle("updated → build $now ✓")
+                .setRawView(body)
+                .setNeutralButton("GitHub") { _, _ -> openUrl("https://github.com/ronaldoyosua2-droid/rimworld-mod-updater/releases/tag/build-$now") }
+                .setPositiveButton("OK", null)
+                .show()
+        }
+    }
+
     private fun showUpdateBanner(info: AppUpdate.Info) {
         updateBanner.removeAllViews()
         updateBanner.addView(term(tr("⟳ app_update: build ${info.build} tersedia", "⟳ app_update: build ${info.build} available"), 12f, Hx.AMBER, bold = true))
-        info.notes.take(3).forEach { n ->
-            updateBanner.addView(term("• $n", 10.5f, Hx.BRIGHT).apply { setPadding(0, px(3), 0, 0) })
+        val shown = info.notes.new.take(2).map { "✨ " to it } + info.notes.fixed.take(2).map { "🐛 " to it }
+        shown.forEach { (tag, n) ->
+            updateBanner.addView(term(tag + n.removePrefix("✨").removePrefix("🐛").trim(), 10.5f, Hx.BRIGHT).apply { setPadding(0, px(3), 0, 0) })
         }
         updateBanner.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1267,10 +1364,12 @@ class MainActivity : AppCompatActivity() {
         sb.append(hl("> last_scan  : ", if (scanT > 0) fmtMs(scanT) else "never", if (scanT > 0) " · $scanN mods" else ""))
         sb.append("\n")
         sb.append(hl("> last_update: ", if (updT > 0) fmtMs(updT) else "never", if (updT > 0) " · $updN mods" else ""))
-        val hiddenN = visible.count { StatusKind.isHidden(it.status) }
-        if (hiddenN > 0) {
+        val privN = visible.count { isPrivateMod(it) }
+        if (privN > 0) {
             sb.append("\n")
-            sb.append(hl("> hidden     : ", "🔒 $hiddenN mods", tr(" belum publik di Workshop", " not public on the Workshop")))
+            val a = sb.length
+            sb.append(hl("> private    : ", "🔒 $privN mods", tr(" tidak publik di Workshop", " not public on the Workshop")))
+            sb.setSpan(android.text.style.ForegroundColorSpan(Hx.PINK), a + 15, sb.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         summaryText.text = sb
     }
@@ -1372,8 +1471,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun modCard(m: ModEntry): ScanReveal {
         val hidden = StatusKind.isHidden(m.status)
+        val private = isPrivateMod(m)
         val accent = when {
-            m.updateAvailable || hidden -> Hx.AMBER
+            hidden -> Hx.PINK
+            m.updateAvailable -> Hx.AMBER
             StatusKind.isFailed(m.status) -> Hx.RED
             else -> Hx.GREEN
         }
@@ -1381,7 +1482,15 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(px(12), px(10), px(12), px(10))
         }
-        box.addView(term(m.displayName + (if (m.isNew) "  [NEW]" else "") + "  ⧉", 14f, Hx.BRIGHT, bold = true).apply {
+        val titleText = android.text.SpannableStringBuilder(m.displayName + (if (m.isNew) "  [NEW]" else ""))
+        if (private) {
+            val a = titleText.length
+            titleText.append("  🔒 PRIVATE")
+            titleText.setSpan(android.text.style.ForegroundColorSpan(Hx.PINK), a, titleText.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            titleText.setSpan(android.text.style.RelativeSizeSpan(0.7f), a, titleText.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        titleText.append("  ⧉")
+        box.addView(term(titleText, 14f, Hx.BRIGHT, bold = true).apply {
             // ketuk = salin nama, tekan lama = menu (salin folder, cari di Workshop, buka halaman)
             setOnClickListener {
                 copyText(m.displayName, tr("Nama mod", "Mod name"))
@@ -1425,7 +1534,7 @@ class MainActivity : AppCompatActivity() {
                 hl("last_update: ", "never", tr(" (belum pernah diupdate lewat app)", " (not updated by the app yet)"))
             // warna & kecepatan cahaya ikut status: merah cepat ⚠, kuning normal, hijau lambat
             val hudMode = when {
-                hidden -> HudBox.Mode.UPDATE
+                hidden -> HudBox.Mode.PRIVATE
                 StatusKind.isFailed(m.status) -> HudBox.Mode.DANGER
                 m.updateAvailable -> HudBox.Mode.UPDATE
                 StatusKind.isOk(m.status) -> HudBox.Mode.OK
@@ -1471,7 +1580,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             background = boxBg()
             addView(View(this@MainActivity).apply {
-                setBackgroundColor(accent)
+                setBackgroundColor(if (private) Hx.PINK else accent)
             }, LinearLayout.LayoutParams(px(2), ViewGroup.LayoutParams.MATCH_PARENT).apply {
                 topMargin = px(8); bottomMargin = px(8)
             })
@@ -2146,6 +2255,7 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         // cek build baru di GitHub (paling sering tiap 10 menit)
         if (System.currentTimeMillis() - lastUpdateCheck > 10 * 60_000L) checkAppUpdate(manual = false)
+        showWhatsNewOnce()
         // kembali ke aplikasi (mis. dari Zomdroid): cek folder mod, mod baru langsung muncul
         if (!busy && System.currentTimeMillis() - lastRescan > 5000) lifecycleScope.launch { rescanFolders() }
     }
@@ -2755,6 +2865,8 @@ class MainActivity : AppCompatActivity() {
                 val details = withContext(Dispatchers.IO) { WorkshopApi.getDetails(targets.map { it.workshopId }) }.toMutableMap()
                 // tidak ada di Web API publik (alpha / hidden): coba lewat akun yang login
                 val missing = targets.map { it.workshopId }.filter { details[it]?.ok != true }.distinct()
+                // semua yang tidak ada di Web API publik = mod privat (terbaca lewat akun atau tidak)
+                targets.forEach { it.isPrivate = it.workshopId in missing }
                 if (missing.isNotEmpty() && !SteamManager.loggedIn) {
                     // sambungkan sesi tersimpan (akun kalau ada token, kalau tidak anonymous)
                     try { SteamManager.ensureLoggedIn(this@MainActivity) } catch (e: Exception) { AppLog.w("Sambung Steam gagal: ${e.message}") }

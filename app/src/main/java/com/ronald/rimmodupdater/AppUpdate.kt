@@ -15,17 +15,35 @@ import java.net.URL
 object AppUpdate {
     private const val LATEST = "https://api.github.com/repos/ronaldoyosua2-droid/rimworld-mod-updater/releases/latest"
 
-    class Info(val build: Int, val notes: List<String>, val apkUrl: String, val size: Long)
+    /** Isi "What's new" per kategori. */
+    class Notes(val new: List<String>, val fixed: List<String>) {
+        val all: List<String> get() = new + fixed
+        val isEmpty: Boolean get() = new.isEmpty() && fixed.isEmpty()
+    }
 
-    /** Rilis terbaru kalau lebih baru dari aplikasi ini; null kalau sudah terbaru / gagal. */
-    fun check(): Info? = try {
-        val c = URL(LATEST).openConnection() as HttpURLConnection
+    class Info(val build: Int, val notes: Notes, val apkUrl: String, val size: Long)
+
+    private fun get(url: String): JSONObject {
+        val c = URL(url).openConnection() as HttpURLConnection
         c.connectTimeout = 8_000
         c.readTimeout = 10_000
         c.setRequestProperty("Accept", "application/vnd.github+json")
         c.setRequestProperty("User-Agent", "ModSyncUpdate")
         if (c.responseCode != 200) throw Exception("HTTP ${c.responseCode}")
-        val o = JSONObject(c.inputStream.bufferedReader().use { it.readText() })
+        return JSONObject(c.inputStream.bufferedReader().use { it.readText() })
+    }
+
+    /** What's new dari rilis build tertentu (untuk jendela setelah update). null = gagal / offline. */
+    fun notesOf(build: Int): Notes? = try {
+        notes(get("https://api.github.com/repos/ronaldoyosua2-droid/rimworld-mod-updater/releases/tags/build-$build").optString("body"))
+    } catch (e: Exception) {
+        AppLog.w("Baca What's new build $build gagal: ${e.message}")
+        null
+    }
+
+    /** Rilis terbaru kalau lebih baru dari aplikasi ini; null kalau sudah terbaru / gagal. */
+    fun check(): Info? = try {
+        val o = get(LATEST)
         val build = o.optString("tag_name").removePrefix("build-").toIntOrNull() ?: 0
         val assets = o.optJSONArray("assets")
         var url = ""
@@ -40,12 +58,29 @@ object AppUpdate {
         null
     }
 
-    /** Poin "What's new" dari deskripsi rilis (tanpa tanda markdown). */
-    private fun notes(body: String): List<String> {
+    /**
+     * Poin "What's new" dari deskripsi rilis, dibagi NEW / FIXED.
+     * Pakai judul "### ✨ New" / "### 🐛 Fixed"; tanpa judul (rilis lama): poin 🐛 / "Fixed" = FIXED.
+     */
+    fun notes(body: String): Notes {
         val start = body.indexOf("What's new")
         val part = if (start < 0) body else body.substring(start).substringBefore("\n---")
-        return part.lines().map { it.trim() }.filter { it.startsWith("- ") }
-            .map { it.removePrefix("- ").replace("**", "").replace("`", "") }.take(6)
+        val new = mutableListOf<String>()
+        val fixed = mutableListOf<String>()
+        var section: Boolean? = null // true = new, false = fixed
+        part.lines().map { it.trim() }.forEach { line ->
+            val low = line.lowercase()
+            when {
+                line.startsWith("#") && "fix" in low -> section = false
+                line.startsWith("#") && "new" in low && "what's new" !in low -> section = true
+                line.startsWith("- ") -> {
+                    val text = line.removePrefix("- ").replace("**", "").replace("`", "").trim()
+                    val isFix = section?.not() ?: (text.startsWith("🐛") || low.contains("fixed"))
+                    (if (isFix) fixed else new).add(text)
+                }
+            }
+        }
+        return Notes(new.take(8), fixed.take(8))
     }
 
     /** Download APK ke cache (folder yang dibagikan lewat FileProvider). */
