@@ -1,4 +1,3 @@
-- 🐛 **Fixed: crash on Workshop collections, for real this time** (e.g. "LFS Mods", "Genesis" packs). Each mod now downloads only its own files, and a collection is never downloaded as one big item.
-- 📚 Collections found in **Required items** are replaced by the mods inside them, so they install one by one.
-- ⟳ **Update the app from inside the app** — when a new build is out, a yellow box shows what's new with an **UPDATE** button: it downloads the APK and opens Android's installer. Also in ☰ → **check app update**.
-- 🔍 **Search history in [+] INSTALL** — tap the search box to see your last 15 searches (per game); tap one to search again, ✕ to remove it.
+- 🔒 **Alpha / hidden mods are no longer shown as errors** — if a mod's folder is on your phone but the mod isn't public on the Workshop (e.g. a mod still in alpha), its card turns yellow: *Not public on the Workshop · local files kept*. It's skipped by UPDATE ALL and re-checked on every SCAN UPDATE, so it goes back to normal by itself once the author releases it.
+- 🔁 **New REPLACE button** (RimWorld) — on hidden mods (and in the long-press menu of any folder mod): pick a zip or folder with the new version and the app replaces the mod in place. Nested folders in zips are handled, a different mod (packageId) is refused, and duplicate copies in your Mods folder are reported.
+- ⇅ New filter **🔒 HIDDEN**, and a `hidden` count in the summary at the top.
