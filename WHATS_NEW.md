@@ -1,2 +1,2 @@
-- 🔑 **Hidden / alpha mods work with your Steam account** — when you're logged in, mods that aren't public on the Workshop are checked through your account. If your account has access, the card goes back to normal and **UPDATE / FORCE** work again (same folder, no duplicates). Without access it stays 🔒 with REPLACE.
-- ⚡ **SCAN UPDATE reacts instantly** — the panel appears right away ("Reading mod folders…") and extra taps are ignored, so no more double scans.
+- 🐛 **Fixed: hidden / alpha mods failed to download with "CancellationException"** when logged in. With an account the app now downloads through the same Steam path that already reads these mods, so UPDATE / FORCE work for mods your account can access.
+- 🛡️ The collection guard stays: collections are still blocked before any download, so the out-of-memory crash can't come back.
