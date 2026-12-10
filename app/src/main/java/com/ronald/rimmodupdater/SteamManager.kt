@@ -8,6 +8,9 @@ import `in`.dragonbra.javasteam.depotdownloader.data.PubFileItem
 import `in`.dragonbra.javasteam.depotdownloader.data.UgcItem
 import `in`.dragonbra.javasteam.enums.EResult
 import `in`.dragonbra.javasteam.enums.EWorkshopFileType
+import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesPublishedfileSteamclient
+import `in`.dragonbra.javasteam.rpc.service.PublishedFile
+import `in`.dragonbra.javasteam.steam.handlers.steamunifiedmessages.SteamUnifiedMessages
 import `in`.dragonbra.javasteam.steam.authentication.AuthPollResult
 import `in`.dragonbra.javasteam.steam.authentication.AuthSessionDetails
 import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesAuthSteamclient.EAuthSessionGuardType
@@ -633,13 +636,21 @@ object SteamManager {
 
         // Download HANYA konten item ini (UGC = manifest-nya sendiri). Lewat PubFileItem, sebuah koleksi
         // ikut men-download semua isinya sekaligus → memori habis → crash (mis. "LFS Mods", 29 mod).
-        val details = try { WorkshopApi.getDetails(listOf(workshopId.toString()))[workshopId.toString()] } catch (e: Exception) {
+        var details = try { WorkshopApi.getDetails(listOf(workshopId.toString()))[workshopId.toString()] } catch (e: Exception) {
             AppLog.w("Detail $workshopId gagal dibaca (${e.message}), pakai cara lama"); null
         }
-        if (details != null && details.ok && WorkshopApi.hasNoContent(details)) {
+        // mod tidak publik (alpha / hidden): ambil detail lewat akun yang login
+        if (details?.ok != true && loggedIn && !anonymous) {
+            accountDetails(appId, listOf(workshopId.toString()))[workshopId.toString()]?.takeIf { it.ok }?.let {
+                AppLog.i("Mod $workshopId tidak publik, download lewat akun")
+                details = it
+            }
+        }
+        val det = details
+        if (det != null && det.ok && WorkshopApi.hasNoContent(det)) {
             throw CollectionException(workshopId)
         }
-        val ugc = details?.contentId?.toLongOrNull()?.takeIf { it > 0 }
+        val ugc = details?.contentId?.toULongOrNull()?.toLong()?.takeIf { it != 0L }
 
         try {
             dd.add(
@@ -682,4 +693,47 @@ object SteamManager {
     class CollectionException(val id: Long) : Exception(
         tr("Ini koleksi/paket berisi mod lain, bukan mod. Pasang lewat [+] INSTALL supaya isinya dipasang satu per satu.",
             "This is a collection/pack of other mods, not a mod. Install it via [+] INSTALL so its mods are installed one by one."))
+
+    /**
+     * Detail mod lewat AKUN yang login (bukan Web API publik): mod hidden/alpha yang boleh diakses
+     * akun ini ikut terbaca. Hanya untuk sesi akun; anonymous → kosong.
+     */
+    suspend fun accountDetails(appId: Int, ids: List<String>): Map<String, WorkshopApi.Details> = withContext(Dispatchers.IO) {
+        val c = client
+        if (ids.isEmpty() || c == null || !loggedIn || anonymous || !c.isConnected) return@withContext emptyMap()
+        val out = mutableMapOf<String, WorkshopApi.Details>()
+        try {
+            val unified = c.getHandler(SteamUnifiedMessages::class.java) ?: return@withContext emptyMap()
+            val service = unified.createService(PublishedFile::class.java)
+            ids.mapNotNull { it.toLongOrNull() }.chunked(50).forEach { chunk ->
+                val req = SteammessagesPublishedfileSteamclient.CPublishedFile_GetDetails_Request.newBuilder().apply {
+                    appid = appId
+                    includechildren = false
+                    chunk.forEach { addPublishedfileids(it) }
+                }.build()
+                val res = withTimeout(30_000) { service.getDetails(req).await() }
+                if (res.result != EResult.OK) {
+                    AppLog.w("GetDetails (akun) ditolak: ${res.result}")
+                    return@forEach
+                }
+                res.body.publishedfiledetailsList.forEach { d ->
+                    val id = d.publishedfileid.toString()
+                    val ok = d.result == EResult.OK.code() && d.hcontentFile != 0L
+                    AppLog.i("Akun: mod $id result=${d.result} visibility=${d.visibility} banned=${d.banned} content=${d.hcontentFile != 0L}")
+                    out[id] = WorkshopApi.Details(
+                        id = id,
+                        ok = ok,
+                        title = d.title.ifBlank { null },
+                        timeUpdated = d.timeUpdated.toLong(),
+                        fileSize = d.fileSize,
+                        appId = d.consumerAppid,
+                        contentId = if (d.hcontentFile != 0L) java.lang.Long.toUnsignedString(d.hcontentFile) else "",
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            AppLog.w("GetDetails lewat akun gagal: ${e.message}")
+        }
+        out
+    }
 }

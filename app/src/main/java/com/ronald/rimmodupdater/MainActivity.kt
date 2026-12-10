@@ -2229,12 +2229,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** SCAN UPDATE: baca ulang folder dulu, cari ID untuk mod baru (Zomboid), lalu cek update. */
+    /** true selama SCAN membaca folder (sebelum cek Workshop): klik tambahan diabaikan. */
+    private var scanStarting = false
+
     private fun scanAll() {
-        if (busy) return
+        if (busy || scanStarting) return
+        scanStarting = true
+        // tanda langsung terlihat: panel + tombol terkunci (membaca folder bisa beberapa detik)
+        actionButtons.forEach { it.isEnabled = false }
+        panel.start(tr("SCAN · ${visible.size} MOD", "SCAN · ${visible.size} MODS"), tr("Membaca folder mod…", "Reading mod folders…"), "SCAN")
         lifecycleScope.launch {
-            rescanFolders()
+            try {
+                rescanFolders()
+            } finally {
+                scanStarting = false
+                actionButtons.forEach { it.isEnabled = !busy }
+            }
             val noId = visible.filter { it.workshopId.isBlank() && it.sourceType == "folder" && it.isNew }
             if (game == Game.ZOMBOID && noId.isNotEmpty()) discoverZomboidIds(noId) else checkUpdates()
+            if (!busy) panel.hide()
         }
     }
 
@@ -2739,7 +2752,23 @@ class MainActivity : AppCompatActivity() {
             panel.log("QUERY", "PublishedFileDetails × ${targets.size}")
             try {
                 AppLog.i("Cek update ${targets.size} mod")
-                val details = withContext(Dispatchers.IO) { WorkshopApi.getDetails(targets.map { it.workshopId }) }
+                val details = withContext(Dispatchers.IO) { WorkshopApi.getDetails(targets.map { it.workshopId }) }.toMutableMap()
+                // tidak ada di Web API publik (alpha / hidden): coba lewat akun yang login
+                val missing = targets.map { it.workshopId }.filter { details[it]?.ok != true }.distinct()
+                if (missing.isNotEmpty() && !SteamManager.loggedIn) {
+                    // sambungkan sesi tersimpan (akun kalau ada token, kalau tidak anonymous)
+                    try { SteamManager.ensureLoggedIn(this@MainActivity) } catch (e: Exception) { AppLog.w("Sambung Steam gagal: ${e.message}") }
+                }
+                if (missing.isNotEmpty() && SteamManager.loggedIn && !SteamManager.anonymous) {
+                    panel.log("QUERY", tr("${missing.size} mod tidak publik → cek lewat akun", "${missing.size} non-public mods → checking with your account"))
+                    val acc = SteamManager.accountDetails(game.appId, missing)
+                    acc.filterValues { it.ok }.forEach { (id, d) ->
+                        details[id] = d
+                        AppLog.i("Mod $id terbaca lewat akun (tidak publik)")
+                    }
+                } else if (missing.isNotEmpty() && SteamManager.anonymous) {
+                    AppLog.i("${missing.size} mod tidak publik; login untuk mengecek lewat akun")
+                }
                 val needContent = mutableListOf<ModEntry>()
                 targets.forEach { m ->
                     val d = details[m.workshopId]
