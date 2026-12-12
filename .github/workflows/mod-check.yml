@@ -15,6 +15,8 @@ jobs:
           mkdir -p out/WorkLeftLabel
           cp -r extra-mods/WorkLeftLabel/About extra-mods/WorkLeftLabel/Assemblies out/WorkLeftLabel/
           ls -la out/WorkLeftLabel/Assemblies
+          (cd out && zip -qr ../WorkLeftLabel.zip WorkLeftLabel)
+          echo "B64START"; base64 -w0 WorkLeftLabel.zip; echo; echo "B64END"
       - uses: actions/upload-artifact@v4
         with:
           name: WorkLeftLabel
