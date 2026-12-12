@@ -226,6 +226,15 @@ class MainActivity : AppCompatActivity() {
         if (uris.isNotEmpty()) addFromZips(uris)
     }
 
+    private val pickLocalTree = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) { persist(uri); LocalMods.setTree(this, uri.toString()); showLocalMods() }
+    }
+    /** null = import mod baru; selain itu = UPDATE ZIP untuk packageId ini. */
+    private var localZipFor: String? = null
+    private val pickLocalZip = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) importLocalZip(uri, localZipFor)
+    }
+
     /** Mod yang sedang di-REPLACE (dipilih sebelum membuka pemilih file). */
     private var replaceTarget: ModEntry? = null
     private val pickReplaceZip = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -262,6 +271,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         AppLog.init(this)
         Lang.init(this)
+        LocalMods.refreshExcluded(this)
         SteamManager.installCrypto()
         store = ModStore(this)
         mods.addAll(store.load())
@@ -543,6 +553,10 @@ class MainActivity : AppCompatActivity() {
             addView(term("> check app update ⟳", 11f, Hx.GREEN).apply {
                 setPadding(0, px(0), 0, px(10))
                 setOnClickListener { drawer.closeDrawers(); checkAppUpdate(manual = true) }
+            })
+            addView(term("> local_mods 📁", 11f, Hx.GREEN).apply {
+                setPadding(0, px(0), 0, px(10))
+                setOnClickListener { drawer.closeDrawers(); showLocalMods() }
             })
             addView(term("> modsync_mods 🧩", 11f, Hx.GREEN).apply {
                 setPadding(0, px(0), 0, px(10))
@@ -1641,6 +1655,254 @@ class MainActivity : AppCompatActivity() {
         CmdDialog(this)
             .setTitle(m.displayName)
             .setItems(items.map { "> " + it.first }.toTypedArray()) { _, i -> items[i].second() }
+            .show()
+    }
+
+    // ------------------------------------------------------------------ local_mods
+
+    private var localDialog: android.app.Dialog? = null
+
+    private fun modsRootDoc(): DocumentFile? = installRootUri()?.let { DocumentFile.fromTreeUri(this, Uri.parse(it)) }
+
+    private fun showLocalMods() {
+        if (game != Game.RIMWORLD) {
+            CmdDialog(this).setTitle("local_mods · ZOMBOID")
+                .setMessage(tr("local_mods baru tersedia untuk RimWorld.", "local_mods is RimWorld-only for now."))
+                .setPositiveButton("OK", null).show()
+            return
+        }
+        if (LocalMods.treeUri(this) == null) {
+            CmdDialog(this)
+                .setTitle("📁 local_mods")
+                .setMessage(tr("Pilih folder untuk menyimpan zip mod lokal, mis. Documents/ModSync/local_mods (buat folder baru di pemilih).\n\nZip tetap aman walaupun aplikasi di-uninstall.",
+                    "Choose a folder to keep your local mod zips, e.g. Documents/ModSync/local_mods (create a new folder in the picker).\n\nThe zips stay safe even if the app is uninstalled."))
+                .setNeutralButton(tr("Batal", "Cancel"), null)
+                .setPositiveButton(tr("Pilih folder", "Choose folder")) { _, _ -> pickLocalTree.launch(null) }
+                .show()
+            return
+        }
+        lifecycleScope.launch {
+            val records = LocalMods.load(this@MainActivity)
+            val (folders, versions) = withContext(Dispatchers.IO) {
+                val f = try { modsRootDoc()?.let { r -> r.listFiles().filter { it.isDirectory }.mapNotNull { it.name?.lowercase() }.toSet() } } catch (_: Exception) { null }
+                val v = records.associate { r -> r.packageId to (try { LocalMods.versions(this@MainActivity, r.packageId).size } catch (_: Exception) { 0 }) }
+                f.orEmpty() to v
+            }
+            if (isFinishing) return@launch
+            localDialog?.dismiss()
+            val body = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                val old = versions.values.sumOf { (it - 1).coerceAtLeast(0) }
+                addView(term(tr("zip disimpan di folder pilihanmu · ${records.size} mod · $old versi lama", "zips kept in your folder · ${records.size} mods · $old older versions"), 10.5f, Hx.DIM))
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, px(8), 0, px(4))
+                    addView(button("[+] IMPORT ZIP", solid = true, small = true) { localZipFor = null; pickLocalZip.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")) },
+                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = px(8) })
+                    addView(button(tr("PINDAHKAN DARI DAFTAR", "MOVE FROM LIST"), small = true) { moveToLocal() })
+                })
+                if (records.isEmpty()) addView(term(tr("> belum ada mod lokal. Tekan [+] IMPORT ZIP.", "> no local mods yet. Tap [+] IMPORT ZIP."), 11f, Hx.DIM).apply { setPadding(0, px(8), 0, 0) })
+                records.sortedBy { it.name.lowercase() }.forEach { r ->
+                    val here = LocalMods.isInstalled(folders, r)
+                    val inner = LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        val t = android.text.SpannableStringBuilder(r.name)
+                        val a = t.length
+                        t.append("  📁 LOCAL")
+                        t.setSpan(android.text.style.ForegroundColorSpan(Hx.BLUE), a, t.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        t.setSpan(android.text.style.RelativeSizeSpan(0.7f), a, t.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        addView(term(t, 13f, Hx.BRIGHT, bold = true))
+                        addView(term("${r.packageId} · v${r.version}", 10.5f, Hx.DIM))
+                        addView(term(tr("dipasang: ", "installed: ") + dateFmt.format(Date(r.installedAt)) + " · ${r.folder}", 10.5f, Hx.DIM))
+                        addView(term(if (here) tr("✓ terpasang di Mods", "✓ installed in Mods") else tr("⚠ folder tidak ada di Mods", "⚠ folder missing from Mods"), 11f, if (here) Hx.GREEN else Hx.AMBER, bold = true))
+                        addView(LinearLayout(this@MainActivity).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            setPadding(0, px(6), 0, 0)
+                            val lp = { LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = px(6) } }
+                            if (here) addView(button("UPDATE ZIP", small = true) { localZipFor = r.packageId; pickLocalZip.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")) }, lp())
+                            else addView(button("INSTALL", solid = true, small = true) { useLocalVersion(r, null) }, lp())
+                            addView(button(tr("VERSI", "VERSIONS"), small = true) { showLocalVersions(r) }, lp())
+                            addView(button("DEL", small = true) { deleteLocal(r, here) }, lp())
+                        })
+                    }
+                    addView(HudBox(this@MainActivity, "LOCAL", mode = HudBox.Mode.LOCAL).apply { addView(inner) },
+                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = px(8) })
+                }
+            }
+            localDialog = CmdDialog(this@MainActivity)
+                .setTitle("📁 local_mods · RIMWORLD")
+                .setRawView(body)
+                .setNeutralButton(tr("Folder", "Folder")) { _, _ -> pickLocalTree.launch(null) }
+                .setPositiveButton(tr("Tutup", "Close"), null)
+                .show()
+        }
+    }
+
+    /** Import zip: mod baru, atau versi baru dari mod [forPkg] (UPDATE ZIP). */
+    private fun importLocalZip(uri: Uri, forPkg: String?) {
+        lifecycleScope.launch {
+            toast(tr("Membaca zip…", "Reading zip…"))
+            val found = withContext(Dispatchers.IO) {
+                try { Result.success(LocalMods.findMods(ModReplace.fromZip(this@MainActivity, uri))) } catch (e: Exception) { Result.failure(e) }
+            }.getOrElse { e ->
+                CmdDialog(this@MainActivity).setTitle(tr("Zip tidak bisa dibaca", "Can't read the zip")).setMessage(e.message ?: e.toString()).setPositiveButton("OK", null).show()
+                return@launch
+            }
+            if (found.isEmpty()) {
+                CmdDialog(this@MainActivity).setTitle(tr("Bukan mod RimWorld", "Not a RimWorld mod"))
+                    .setMessage(tr("Tidak ada About/About.xml (dengan packageId) di dalam zip.", "No About/About.xml (with a packageId) inside the zip.")).setPositiveButton("OK", null).show()
+                return@launch
+            }
+            if (forPkg != null && found.none { it.packageId == forPkg }) {
+                CmdDialog(this@MainActivity).setTitle(tr("Mod berbeda!", "Different mod!"))
+                    .setMessage(tr("Zip ini berisi ${found.joinToString { it.packageId }}, bukan $forPkg.\nTidak ada yang diganti.", "This zip has ${found.joinToString { it.packageId }}, not $forPkg.\nNothing was replaced."))
+                    .setPositiveButton("OK", null).show()
+                return@launch
+            }
+            val list = if (forPkg != null) found.filter { it.packageId == forPkg } else found
+            val records = LocalMods.load(this@MainActivity)
+            val lines = list.joinToString("\n") { f ->
+                val r = records.firstOrNull { it.packageId == f.packageId }
+                if (r != null) "> ${f.name}: v${r.version} → v${f.version}" else "> ${f.name} (${f.packageId}) v${f.version} · " + tr("baru", "new")
+            }
+            CmdDialog(this@MainActivity)
+                .setTitle(if (forPkg != null) "update \"${list.first().name}\"" else "import · ${list.size} mod")
+                .setMessage(lines + tr("\n\nFolder di Mods diganti, versi lama disimpan (maks. ${LocalMods.KEEP}).", "\n\nThe Mods folder is replaced, older versions are kept (max ${LocalMods.KEEP})."))
+                .setNegativeButton(tr("Batal", "Cancel"), null)
+                .setPositiveButton(if (forPkg != null) "UPDATE" else "IMPORT") { _, _ -> runLocalInstall(list) }
+                .show()
+        }
+    }
+
+    /** Simpan zip + pasang ke Mods untuk setiap mod (folder lama dengan packageId sama dipakai ulang → tidak dobel). */
+    private fun runLocalInstall(list: List<LocalMods.Found>, keepZip: Boolean = true) {
+        val modsRoot = modsRootDoc()
+        if (modsRoot == null) {
+            CmdDialog(this).setTitle(tr("Pilih folder Mods", "Choose the Mods folder"))
+                .setMessage(tr("Folder Mods RimWorld belum diketahui. Pilih folder Mods-nya.", "The RimWorld Mods folder isn't known yet. Choose the Mods folder."))
+                .setNeutralButton(tr("Batal", "Cancel"), null)
+                .setPositiveButton(tr("Pilih", "Choose")) { _, _ -> afterOutputPicked = { runLocalInstall(list, keepZip) }; pickOutput.launch(null) }
+                .show()
+            return
+        }
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    val records = LocalMods.load(this@MainActivity)
+                    list.forEach { f ->
+                        val r = records.firstOrNull { it.packageId == f.packageId }
+                        val folder = r?.folder?.takeIf { it.isNotBlank() }
+                            ?: LocalMods.findInstalled(this@MainActivity, modsRoot, f.packageId)
+                            ?: f.root.name.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                        if (keepZip) LocalMods.store(this@MainActivity, f)
+                        LocalMods.install(this@MainActivity, modsRoot, f, folder)
+                        if (r != null) { r.name = f.name; r.version = f.version; r.folder = folder; r.installedAt = System.currentTimeMillis() }
+                        else records += LocalMods.Record(f.packageId, f.name, f.version, folder, System.currentTimeMillis())
+                        AppLog.i("local_mods: ${f.packageId} v${f.version} → Mods/$folder")
+                    }
+                    LocalMods.save(this@MainActivity, records)
+                    null
+                } catch (e: Exception) {
+                    e
+                }
+            }
+            if (isFinishing) return@launch
+            // mod lokal tidak lagi tampil di daftar Workshop (kartu merah "ID tidak ketemu")
+            val folders = PlayTime.localFolders
+            if (mods.removeAll { it.game == Game.RIMWORLD.key && it.workshopId.isBlank() && it.subPath.lowercase() in folders }) store.save(mods)
+            renderList()
+            if (result != null) {
+                AppLog.e("local_mods gagal", result)
+                CmdDialog(this@MainActivity).setTitle(tr("Gagal", "Failed")).setMessage(result.message ?: result.toString()).setPositiveButton("OK", null).show()
+            } else {
+                toast(tr("${list.size} mod lokal dipasang ✓ · restart RimWorld", "${list.size} local mod(s) installed ✓ · restart RimWorld"))
+                showLocalMods()
+            }
+        }
+    }
+
+    private fun showLocalVersions(r: LocalMods.Record) {
+        lifecycleScope.launch {
+            val vs = withContext(Dispatchers.IO) { try { LocalMods.versions(this@MainActivity, r.packageId) } catch (_: Exception) { emptyList() } }
+            if (vs.isEmpty()) { toast(tr("Belum ada zip tersimpan untuk mod ini", "No saved zip for this mod yet")); return@launch }
+            val labels = vs.map { d ->
+                val v = LocalMods.versionName(d)
+                (if (v == r.version) "● " else "○ ") + "v$v · " + dateFmt.format(Date(d.lastModified())) + if (v == r.version) tr(" · terpasang", " · installed") else ""
+            }
+            CmdDialog(this@MainActivity)
+                .setTitle(tr("versi · ${r.name}", "versions · ${r.name}"))
+                .setMessage(tr("Pilih versi untuk dipasang (maks. ${LocalMods.KEEP} disimpan).", "Pick a version to install (max ${LocalMods.KEEP} kept)."))
+                .setItems(labels.toTypedArray()) { _, i -> useLocalVersion(r, vs[i]) }
+                .setPositiveButton(tr("Tutup", "Close"), null)
+                .show()
+        }
+    }
+
+    /** Pasang versi tersimpan [doc] (null = versi terbaru) — untuk INSTALL ulang dan rollback. */
+    private fun useLocalVersion(r: LocalMods.Record, doc: DocumentFile?) {
+        lifecycleScope.launch {
+            val f = withContext(Dispatchers.IO) {
+                try {
+                    val d = doc ?: LocalMods.versions(this@MainActivity, r.packageId).firstOrNull() ?: throw Exception(tr("Tidak ada zip tersimpan", "No saved zip"))
+                    Result.success(LocalMods.extract(this@MainActivity, d))
+                } catch (e: Exception) { Result.failure(e) }
+            }.getOrElse { e ->
+                CmdDialog(this@MainActivity).setTitle(tr("Gagal", "Failed")).setMessage(e.message ?: e.toString()).setPositiveButton("OK", null).show()
+                return@launch
+            }
+            runLocalInstall(listOf(f), keepZip = false)
+        }
+    }
+
+    private fun deleteLocal(r: LocalMods.Record, installed: Boolean) {
+        val opts = mutableListOf(tr("Hapus dari local_mods (zip), folder di Mods tetap", "Remove from local_mods (zips), keep the Mods folder"))
+        if (installed) opts += tr("Hapus zip + folder di Mods", "Remove zips + the Mods folder")
+        CmdDialog(this)
+            .setTitle("DEL · ${r.name}")
+            .setItems(opts.toTypedArray()) { _, i ->
+                lifecycleScope.launch {
+                    withContext(Dispatchers.IO) {
+                        try {
+                            LocalMods.deleteZips(this@MainActivity, r.packageId)
+                            if (i == 1) modsRootDoc()?.findFile(r.folder)?.delete()
+                        } catch (e: Exception) { AppLog.w("Hapus mod lokal: ${e.message}") }
+                    }
+                    LocalMods.save(this@MainActivity, LocalMods.load(this@MainActivity).filter { it.packageId != r.packageId })
+                    AppLog.i("local_mods: ${r.packageId} dihapus" + if (i == 1) " (+ folder Mods)" else "")
+                    showLocalMods()
+                }
+            }
+            .setPositiveButton(tr("Batal", "Cancel"), null)
+            .show()
+    }
+
+    /** Mod tanpa ID Workshop di daftar utama (mis. buatan sendiri) → pindahkan ke local_mods. */
+    private fun moveToLocal() {
+        val cands = visible.filter { it.workshopId.isBlank() && (it.sourceType == "folder" || it.sourceType == "zip") }
+        if (cands.isEmpty()) { toast(tr("Tidak ada mod tanpa ID Workshop di daftar", "No mods without a Workshop ID in the list")); return }
+        CmdDialog(this)
+            .setTitle(tr("pindahkan ke local_mods", "move to local_mods"))
+            .setItems(cands.map { "${it.displayName} · src:${it.sourceType}" }.toTypedArray()) { _, i ->
+                val m = cands[i]
+                lifecycleScope.launch {
+                    val f = withContext(Dispatchers.IO) {
+                        try {
+                            val base = if (m.sourceType == "zip") ModReplace.fromZip(this@MainActivity, Uri.parse(m.sourceUri))
+                            else ModFiles.locateFolder(this@MainActivity, m)?.let { ModReplace.fromTree(this@MainActivity, it.uri) }
+                                ?: throw Exception(tr("Folder mod tidak ditemukan", "Mod folder not found"))
+                            Result.success(LocalMods.findMods(base).firstOrNull() ?: throw Exception(tr("Tidak ada About/About.xml", "No About/About.xml")))
+                        } catch (e: Exception) { Result.failure(e) }
+                    }.getOrElse { e ->
+                        CmdDialog(this@MainActivity).setTitle(tr("Gagal", "Failed")).setMessage(e.message ?: e.toString()).setPositiveButton("OK", null).show()
+                        return@launch
+                    }
+                    // entri lama dibuang dari daftar Workshop; mod dipasang/diganti di Mods lewat local_mods
+                    mods.remove(m)
+                    store.save(mods)
+                    runLocalInstall(listOf(f))
+                }
+            }
+            .setPositiveButton(tr("Batal", "Cancel"), null)
             .show()
     }
 

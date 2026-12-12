@@ -27,6 +27,8 @@ object Hx {
     val RED = Color.parseColor("#FF5F56")
     /** Mod privat / alpha (tidak publik di Workshop). */
     val PINK = Color.parseColor("#FF6FB5")
+    /** Mod lokal (local_mods). */
+    val BLUE = Color.parseColor("#4FA3FF")
     val ON_GREEN = Color.parseColor("#02130A")
     val MONO: Typeface = Typeface.MONOSPACE
     val MONO_BOLD: Typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
