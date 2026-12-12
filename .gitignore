@@ -15,3 +15,6 @@ rimworld-mod/ModSyncCalendar/Source/obj/
 rimworld-mod/ModSyncCalendar/Source/bin/
 app/src/main/assets/calendar_mod/
 ModSyncCalendar.zip
+extra-mods/*/Assemblies/
+extra-mods/*/Source/obj/
+extra-mods/*/Source/bin/

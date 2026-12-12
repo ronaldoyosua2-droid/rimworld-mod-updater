@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ModMetaData>
+  <name>Work Left Label</name>
+  <author>Ronald</author>
+  <packageId>ronald.workleftlabel</packageId>
+  <modVersion>1.0.0</modVersion>
+  <supportedVersions>
+    <li>1.6</li>
+    <li>1.7</li>
+  </supportedVersions>
+  <modDependencies>
+    <li>
+      <packageId>brrainz.harmony</packageId>
+      <displayName>Harmony</displayName>
+      <steamWorkshopUrl>steam://url/CommunityFilePage/2009463077</steamWorkshopUrl>
+    </li>
+  </modDependencies>
+  <loadAfter>
+    <li>brrainz.harmony</li>
+  </loadAfter>
+  <description>Shows how far a construction is in its name: "Wall (building)" becomes "Wall (building · 6% · 4,000 left)".
+
+Works with any inspect pane or UI mod, because it only changes the frame's label. No gameplay changes.
+
+© Ronald · All rights reserved.</description>
+</ModMetaData>
