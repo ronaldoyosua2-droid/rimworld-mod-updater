@@ -55,7 +55,7 @@ object ModFiles {
         }
         return root.listFiles()
             // mod pendamping ModSync PlayTime bukan mod Workshop: tidak ikut daftar
-            .filter { it.isDirectory && PlayTime.COMPANIONS.none { c -> it.name.equals(c, ignoreCase = true) } && it.child("About")?.isDirectory == true }
+            .filter { it.isDirectory && !PlayTime.isExcludedFolder(it.name) && it.child("About")?.isDirectory == true }
             .mapNotNull { scanModDir(ctx, it, it.name ?: "") }
     }
 

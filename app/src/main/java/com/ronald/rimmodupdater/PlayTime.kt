@@ -15,6 +15,10 @@ object PlayTime {
     const val CALENDAR_FOLDER = "ModSyncCalendar"
     /** Mod pendamping buatan ModSync (bukan mod Workshop): tidak ikut daftar mod. */
     val COMPANIONS = listOf(MOD_FOLDER, CALENDAR_FOLDER)
+    /** Folder mod lokal (local_mods), huruf kecil: juga tidak ikut daftar mod Workshop. */
+    @Volatile var localFolders: Set<String> = emptySet()
+    fun isExcludedFolder(name: String?): Boolean =
+        name != null && (COMPANIONS.any { name.equals(it, ignoreCase = true) } || name.lowercase() in localFolders)
 
     private fun assetDir(folder: String) = (if (folder == CALENDAR_FOLDER) "calendar_mod/" else "playtime_mod/") + folder
 

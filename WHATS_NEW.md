@@ -1,4 +1,5 @@
 ### ✨ New
-- 📋 **What's new after an update** — the first time you open the app after updating, a window shows what changed, split into **NEW** and **FIXED** (once per update, with a GitHub button).
-- 🔗 **Share a Workshop link to the app** — in Steam, a browser or Discord: long-press the link → Share → ModSync Update. It opens the install dialog, or offers UPDATE if the mod is already installed (switches game automatically).
-- 💗 **Private mods in pink** — mods that aren't public on the Workshop (alpha / hidden) get a pink stripe and a **🔒 PRIVATE** label, even when your account can read them. New ⇅ filter **🔒 PRIVATE** and a `private` count at the top.
+- 📁 **local_mods** (☰ menu, RimWorld) — a home for your own mods and mods from outside Steam. **IMPORT ZIP** keeps the zip in a folder you choose (e.g. `Documents/ModSync/local_mods`) and installs it into Mods. Local mods get a blue **📁 LOCAL** card and are no longer shown as red "Workshop ID not found" errors.
+- 🔁 **UPDATE ZIP** — import a newer zip of the same mod (same packageId) to replace it in place; a different mod is refused, and the existing Mods folder is reused so there are no duplicates.
+- ⏪ **Versions / rollback** — the last 3 versions of each local mod are kept; pick one to go back. **INSTALL** puts a mod back if its folder was deleted.
+- ➡️ **Move from list** — move a mod without a Workshop ID (e.g. your own mod) from the main list into local_mods.
