@@ -1,5 +1,6 @@
 ### ✨ New
-- 📁 **local_mods** (☰ menu, RimWorld) — a home for your own mods and mods from outside Steam. **IMPORT ZIP** keeps the zip in a folder you choose (e.g. `Documents/ModSync/local_mods`) and installs it into Mods. Local mods get a blue **📁 LOCAL** card and are no longer shown as red "Workshop ID not found" errors.
-- 🔁 **UPDATE ZIP** — import a newer zip of the same mod (same packageId) to replace it in place; a different mod is refused, and the existing Mods folder is reused so there are no duplicates.
-- ⏪ **Versions / rollback** — the last 3 versions of each local mod are kept; pick one to go back. **INSTALL** puts a mod back if its folder was deleted.
-- ➡️ **Move from list** — move a mod without a Workshop ID (e.g. your own mod) from the main list into local_mods.
+- 🗡️ **Kenshi (KenshiDroid)** — a third game in the game panel (KS). Pick your KenshiDroid instance folder once; Workshop mods install to `steamapps/workshop/content/233860`, the same place KenshiDroid's own Workshop uses. **SCAN UPDATE, UPDATE, [+] INSTALL, LINK/ID** and shared Workshop links work like RimWorld. New mods are enabled automatically next time you open KenshiDroid → Mods.
+- ⚠️ Kenshi mods with a **.dll plugin (RE_Kenshi)** get an amber warning: they don't run in KenshiDroid — look for a **[Meitou Client]** version instead.
+
+### 🐛 Fixed
+- 💥 **Crash while downloading big mods** (music / texture mods, e.g. P-Music): big mods now download with fewer parallel requests so memory stays low, and if memory still runs out the download retries slower instead of closing the app.
