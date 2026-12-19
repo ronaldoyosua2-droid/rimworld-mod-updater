@@ -253,8 +253,7 @@ class MainActivity : AppCompatActivity() {
             val then = afterOutputPicked
             if (game == Game.KENSHI) {
                 lifecycleScope.launch {
-                    val dir = kenshiDir(uri) ?: return@launch
-                    store.setOutputFor(game.key, dir.toString())
+                    if (!saveKenshiRoots(uri)) return@launch
                     toast(tr("Folder Kenshi disimpan", "Kenshi folder saved"))
                     then?.invoke()
                 }
@@ -1465,11 +1464,11 @@ class MainActivity : AppCompatActivity() {
                     "[+] LINK/ID: paste a Workshop link to download a new mod.\n\n> then press SCAN UPDATE_")
             else if (game == Game.KENSHI)
                 "> no mods loaded for KENSHI\n\n" + tr(
-                    "[+] FOLDER : pilih folder instance KenshiDroid (KenshiDroid → instances → nama instance).\n" +
-                    "             Mod Workshop dipasang di steamapps/workshop/content/233860.\n" +
+                    "[+] FOLDER : pilih folder instance KenshiDroid (KenshiDroid → instances → nama instance)\n" +
+                    "             atau folder mods di dalamnya. Mod baru dipasang ke mods/<Nama Mod>.\n" +
                     "[+] INSTALL: cari mod Workshop Kenshi lalu pasang.\n\n> lalu tekan SCAN UPDATE_",
-                    "[+] FOLDER : pick your KenshiDroid instance folder (KenshiDroid → instances → instance name).\n" +
-                    "             Workshop mods go to steamapps/workshop/content/233860.\n" +
+                    "[+] FOLDER : pick your KenshiDroid instance folder (KenshiDroid → instances → instance name)\n" +
+                    "             or the mods folder inside it. New mods go to mods/<Mod Name>.\n" +
                     "[+] INSTALL: search Kenshi Workshop mods and install.\n\n> then press SCAN UPDATE_")
             else
                 "> no mods loaded for RIMWORLD\n\n" + tr(
@@ -2190,55 +2189,71 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun kenshiPickText() = tr(
-        "Pilih folder instance KenshiDroid: KenshiDroid → instances → nama instance-mu.\n\nMod Workshop dipasang di steamapps/workshop/content/233860 (tempat yang sama dengan Workshop bawaan KenshiDroid). Setelah itu buka KenshiDroid → Mods: mod baru otomatis aktif.",
-        "Pick your KenshiDroid instance folder: KenshiDroid → instances → your instance name.\n\nWorkshop mods go to steamapps/workshop/content/233860 (the same place as KenshiDroid's own Workshop). Then open KenshiDroid → Mods: new mods are enabled automatically.")
+        "Pilih folder instance KenshiDroid (KenshiDroid → instances → nama instance-mu) atau folder mods di dalamnya.\n\nMod dibaca dari folder mods (ID Workshop dari file .info) dan folder Workshop steamapps. Mod baru dipasang ke mods/<Nama Mod>, sama seperti KenshiDroid. Setelah itu buka KenshiDroid → Mods untuk mengaktifkannya.",
+        "Pick your KenshiDroid instance folder (KenshiDroid → instances → your instance name) or the mods folder inside it.\n\nMods are read from the mods folder (Workshop IDs from the .info files) and from the steamapps Workshop folder. New mods are installed to mods/<Mod Name>, like KenshiDroid does. Then open KenshiDroid → Mods to enable them.")
 
-    /** Folder Workshop Kenshi dari folder yang dipilih; null (dengan pesan) kalau bukan instance Kenshi. */
-    private suspend fun kenshiDir(picked: Uri): Uri? {
-        val dir = withContext(Dispatchers.IO) {
-            try { ModFiles.kenshiWorkshopDir(this@MainActivity, picked) } catch (e: Exception) {
-                AppLog.e("Folder Workshop Kenshi gagal dibuat di $picked", e); null
+    /** Folder mod Kenshi dari folder yang dipilih; null (dengan pesan) kalau bukan folder Kenshi. */
+    private suspend fun kenshiRoots(picked: Uri): ModFiles.KenshiRoots? {
+        val roots = withContext(Dispatchers.IO) {
+            try { ModFiles.kenshiRoots(this@MainActivity, picked) } catch (e: Exception) {
+                AppLog.e("Folder Kenshi gagal dibaca: $picked", e); null
             }
         }
-        if (dir == null) {
+        if (roots == null) {
+            AppLog.w("Bukan folder Kenshi: $picked")
             CmdDialog(this)
                 .setTitle(tr("Bukan folder Kenshi", "Not a Kenshi folder"))
-                .setMessage(tr("Folder itu bukan instance Kenshi (tidak ada folder data / mods / steamapps).\n\n", "That folder isn't a Kenshi instance (no data / mods / steamapps folder).\n\n") + kenshiPickText())
+                .setMessage(tr("Folder itu bukan instance Kenshi atau folder mods-nya.\n\n", "That folder isn't a Kenshi instance or its mods folder.\n\n") + kenshiPickText())
                 .setPositiveButton("OK", null).show()
-        } else AppLog.i("Folder Workshop Kenshi: $dir")
-        return dir
+        } else AppLog.i("Folder Kenshi: mods=${roots.mods} workshop=${roots.workshop}")
+        return roots
     }
 
-    /** Tambah mod Kenshi dari folder instance KenshiDroid (folder Workshop-nya). */
+    /** Simpan folder Kenshi: mods = tempat install (kalau ada), Workshop = dibaca juga. */
+    private suspend fun saveKenshiRoots(picked: Uri): Boolean {
+        val r = kenshiRoots(picked) ?: return false
+        val main = r.mods ?: r.workshop ?: return false
+        store.setOutputFor(Game.KENSHI.key, main.toString())
+        if (r.mods != null && r.workshop != null) store.setExtraFor(Game.KENSHI.key, r.workshop.toString())
+        else if (r.mods == null) store.setExtraFor(Game.KENSHI.key, null)
+        return true
+    }
+
+    /** Tambah mod Kenshi dari folder instance / mods / Workshop KenshiDroid. */
     private suspend fun addKenshiFolder(picked: Uri) {
-        val dir = kenshiDir(picked)
-        if (dir == null) { setBusy(false); return }
-        store.setOutputFor(Game.KENSHI.key, dir.toString())
-        val found = try {
-            withContext(Dispatchers.IO) { ModFiles.scanKenshi(this@MainActivity, dir) { progress(it) } }
-        } catch (e: Exception) {
-            AppLog.e("Gagal membaca folder Kenshi $dir", e)
-            toast(tr("Gagal membaca folder: ${e.message}", "Couldn't read folder: ${e.message}"))
-            setBusy(false)
-            return
-        }
-        found.forEach {
-            upsert(ModEntry(
-                workshopId = it.workshopId ?: "",
-                name = it.name,
-                sourceType = "folder",
-                sourceUri = dir.toString(),
-                subPath = it.subPath,
-                localTime = it.localTime,
-                status = tr("Belum dicek", "Not checked"),
-                game = Game.KENSHI.key,
-                hasDll = it.hasDll,
-            ))
+        val r = kenshiRoots(picked)
+        if (r == null) { setBusy(false); return }
+        saveKenshiRoots(picked)
+        var total = 0
+        var noId = 0
+        for (dir in listOfNotNull(r.mods, r.workshop)) {
+            val found = try {
+                withContext(Dispatchers.IO) { ModFiles.scanKenshi(this@MainActivity, dir) { progress(it) } }
+            } catch (e: Exception) {
+                AppLog.e("Gagal membaca folder Kenshi $dir", e)
+                toast(tr("Gagal membaca folder: ${e.message}", "Couldn't read folder: ${e.message}"))
+                continue
+            }
+            found.forEach {
+                if (it.workshopId == null) noId++
+                upsert(ModEntry(
+                    workshopId = it.workshopId ?: "",
+                    name = it.name,
+                    sourceType = "folder",
+                    sourceUri = dir.toString(),
+                    subPath = it.subPath,
+                    localTime = it.localTime,
+                    status = if (it.workshopId == null) tr("ID Workshop tidak ketemu, tekan Ubah ID", "Workshop ID not found, tap EDIT ID") else tr("Belum dicek", "Not checked"),
+                    game = Game.KENSHI.key,
+                    hasDll = it.hasDll,
+                ))
+            }
+            total += found.size
+            AppLog.i("Kenshi: ${found.size} mod di $dir (${found.count { it.workshopId == null }} tanpa ID)")
         }
         store.save(mods)
-        AppLog.i("Kenshi: ${found.size} mod Workshop di $dir")
-        toast(if (found.isEmpty()) tr("Folder Kenshi tersimpan. Belum ada mod Workshop: pasang lewat [+] INSTALL.", "Kenshi folder saved. No Workshop mods yet: install some with [+] INSTALL.")
-            else tr("${found.size} mod ditambahkan", "${found.size} mods added"))
+        toast(if (total == 0) tr("Folder Kenshi tersimpan. Belum ada mod: pasang lewat [+] INSTALL.", "Kenshi folder saved. No mods yet: install some with [+] INSTALL.")
+            else tr("$total mod ditambahkan", "$total mods added") + if (noId > 0) tr(" · $noId tanpa ID Workshop", " · $noId without a Workshop ID") else "")
         setBusy(false)
         if (visible.any { StatusKind.isUnchecked(it.status) }) checkUpdates()
     }
@@ -2624,7 +2639,7 @@ class MainActivity : AppCompatActivity() {
         val roots = (mods.filter { it.game == g.key && it.sourceType == "folder" && it.sourceUri != null && it.subPath.isNotBlank() }
             .mapNotNull { it.sourceUri } +
             // Kenshi: folder Workshop instance juga dibaca walau belum ada mod (mod dari Workshop bawaan KenshiDroid)
-            (if (g == Game.KENSHI) listOfNotNull(store.outputFor(g.key)) else emptyList())).distinct()
+            (if (g == Game.KENSHI) listOfNotNull(store.outputFor(g.key), store.extraFor(g.key)) else emptyList())).distinct()
         var added = 0
         var gone = 0
         val goneText = tr("Gagal: folder mod tidak ada di HP (sudah dicek ulang). Tekan DEL untuk buang dari daftar.",
@@ -2721,6 +2736,8 @@ class MainActivity : AppCompatActivity() {
 
     /** Folder tempat mod baru dipasang: folder mod yang sudah dipakai di game ini, atau folder hasil. */
     private fun installRootUri(): String? =
+        // Kenshi: selalu folder mods yang disimpan (bukan folder Workshop), sama seperti KenshiDroid
+        (if (game == Game.KENSHI) store.outputFor(game.key) else null) ?:
         mods.filter { it.game == game.key && it.sourceType == "folder" && it.subPath.isNotBlank() && it.sourceUri != null }
             .groupingBy { it.sourceUri!! }.eachCount().maxByOrNull { it.value }?.key
             ?: store.outputFor(game.key)
@@ -3734,7 +3751,11 @@ class MainActivity : AppCompatActivity() {
                         }
                     } else {
                         // Kenshi: folder Workshop bernama ID item (steamapps/workshop/content/233860/<ID>)
-                        val folderName = if (m.game == Game.KENSHI.key) m.workshopId else ModFiles.safeFolderName(m.displayName, m.workshopId)
+                        // Kenshi: folder Workshop → nama = ID item; folder mods → nama = nama file .mod (mods/<Nama>/<Nama>.mod)
+                        val folderName = if (m.game != Game.KENSHI.key) ModFiles.safeFolderName(m.displayName, m.workshopId)
+                            else if (ModFiles.isKenshiWorkshop(out)) m.workshopId
+                            else work.listFiles()?.filter { it.isFile && it.name.endsWith(".mod", true) }?.map { it.name.dropLast(4) }?.sorted()?.firstOrNull()
+                                ?: ModFiles.safeFolderName(m.displayName, m.workshopId)
                         ModFiles.writeNewFolder(this@MainActivity, out, folderName, work, copyLog(onProgress), copyCb)
                         written?.add(folderName)
                     }

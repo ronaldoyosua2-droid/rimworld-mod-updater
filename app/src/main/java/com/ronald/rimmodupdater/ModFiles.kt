@@ -708,38 +708,55 @@ object ModFiles {
 
     const val KENSHI_WORKSHOP = "233860"
     private val KENSHI_PATH = listOf("steamapps", "workshop", "content", KENSHI_WORKSHOP)
+    /** Data bawaan game di folder mods, bukan mod. */
+    private val KENSHI_CORE = setOf("newwworld", "dialogue", "rebirth", "gamedata")
+
+    /** Folder mod Kenshi: [mods] = instance/mods (tempat KenshiDroid memasang mod), [workshop] = steamapps/workshop/content/233860. */
+    data class KenshiRoots(val mods: Uri?, val workshop: Uri?)
+
+    private fun childDir(ctx: Context, tree: Uri, parentId: String, name: String, create: Boolean): String? {
+        children(ctx, tree, parentId).firstOrNull { it.isDir && it.name.equals(name, true) }?.let { return it.id }
+        if (!create) return null
+        val parent = DocumentsContract.buildDocumentUriUsingTree(tree, parentId)
+        val created = DocumentsContract.createDocument(ctx.contentResolver, parent, DocumentsContract.Document.MIME_TYPE_DIR, name)
+            ?: throw Exception(tr("Gagal membuat folder $name", "Couldn't create folder $name"))
+        return DocumentsContract.getDocumentId(created)
+    }
 
     /**
-     * Folder Workshop Kenshi (steamapps/workshop/content/233860) di instance KenshiDroid yang dipilih.
-     * Boleh memilih folder instance, steamapps, workshop, content, atau 233860 sendiri. Folder yang belum ada dibuat.
-     * Null = yang dipilih bukan folder instance Kenshi.
+     * Folder mod Kenshi dari folder yang dipilih: folder instance (mods + Workshop), folder "mods" sendiri,
+     * atau salah satu folder di jalur steamapps/workshop/content/233860. Null = bukan folder Kenshi.
      */
-    fun kenshiWorkshopDir(ctx: Context, picked: Uri): Uri? {
+    fun kenshiRoots(ctx: Context, picked: Uri): KenshiRoots? {
         val rootId = rootDocId(picked)
         val pickedName = DocumentFile.fromTreeUri(ctx, picked)?.name ?: ""
+        if (pickedName.equals("mods", true)) return KenshiRoots(picked, null)
         val start = KENSHI_PATH.indexOfFirst { it.equals(pickedName, true) }
-        val path = if (start >= 0) KENSHI_PATH.drop(start + 1) else {
-            // harus terlihat seperti instance Kenshi: ada data/, mods/, steamapps/ atau kenshi_x64.exe
-            val kids = children(ctx, picked, rootId)
-            val looksLikeGame = kids.any { k ->
-                (k.isDir && (k.name.equals("data", true) || k.name.equals("steamapps", true) || k.name.equals("mods", true))) ||
-                    k.name.equals("kenshi_x64.exe", true)
-            }
-            if (!looksLikeGame) return null
-            KENSHI_PATH
+        if (start >= 0) {
+            var id = rootId
+            for (name in KENSHI_PATH.drop(start + 1)) id = childDir(ctx, picked, id, name, create = true)!!
+            return KenshiRoots(null, DocumentsContract.buildDocumentUriUsingTree(picked, id))
         }
-        var docId = rootId
-        for (name in path) {
-            val hit = children(ctx, picked, docId).firstOrNull { it.isDir && it.name.equals(name, true) }
-            docId = hit?.id ?: run {
-                val parent = DocumentsContract.buildDocumentUriUsingTree(picked, docId)
-                val created = DocumentsContract.createDocument(ctx.contentResolver, parent, DocumentsContract.Document.MIME_TYPE_DIR, name)
-                    ?: throw Exception(tr("Gagal membuat folder $name", "Couldn't create folder $name"))
-                DocumentsContract.getDocumentId(created)
-            }
+        // folder instance: ada data/, mods/, steamapps/ atau kenshi_x64.exe
+        val kids = children(ctx, picked, rootId)
+        val looksLikeGame = kids.any { k ->
+            (k.isDir && (k.name.equals("data", true) || k.name.equals("steamapps", true) || k.name.equals("mods", true))) ||
+                k.name.equals("kenshi_x64.exe", true)
         }
-        return DocumentsContract.buildDocumentUriUsingTree(picked, docId)
+        if (!looksLikeGame) return null
+        val modsId = childDir(ctx, picked, rootId, "mods", create = true)!!
+        var wsId: String? = rootId
+        for (name in KENSHI_PATH) { wsId = wsId?.let { childDir(ctx, picked, it, name, create = false) } }
+        return KenshiRoots(
+            DocumentsContract.buildDocumentUriUsingTree(picked, modsId),
+            wsId?.let { DocumentsContract.buildDocumentUriUsingTree(picked, it) },
+        )
     }
+
+    /** Folder Workshop Kenshi (nama 233860), bukan folder mods. */
+    fun isKenshiWorkshop(dir: DocumentFile?): Boolean = dir?.name == KENSHI_WORKSHOP
+
+    private val infoIdRegex = Regex("""<id>\s*(\d{5,})\s*</id>""")
 
     /** Ada file .dll di akar folder mod atau satu tingkat di bawahnya (plugin RE_Kenshi). */
     private fun kenshiHasDll(ctx: Context, tree: Uri, kids: List<Child>): Boolean =
@@ -750,21 +767,36 @@ object ModFiles {
         kenshiHasDll(ctx, dir.uri, children(ctx, dir.uri, DocumentsContract.getDocumentId(dir.uri)))
     } catch (_: Exception) { false }
 
-    /** Kenshi: tiap sub-folder ber-nama ID Workshop yang berisi file .mod adalah satu mod. */
+    /**
+     * Mod Kenshi di [uri]: folder Workshop (sub-folder = ID item) atau folder "mods" (sub-folder = nama mod,
+     * berisi <nama>.mod; ID Workshop dari file .info: <id>…</id>).
+     */
     fun scanKenshi(ctx: Context, uri: Uri, onProgress: (String) -> Unit = {}): List<ScannedMod> {
-        val dirs = children(ctx, uri, rootDocId(uri)).filter { it.isDir && it.name.matches(Regex("""\d{5,}""")) }
+        val workshop = DocumentFile.fromTreeUri(ctx, uri)?.name == KENSHI_WORKSHOP
+        val dirs = children(ctx, uri, rootDocId(uri)).filter { d ->
+            d.isDir && if (workshop) d.name.matches(Regex("""\d{5,}""")) else d.name.lowercase() !in KENSHI_CORE && !d.name.startsWith(".")
+        }
         val out = mutableListOf<ScannedMod>()
         dirs.forEachIndexed { i, d ->
             if (i % 10 == 0) onProgress(tr("Membaca folder mod ${i + 1}/${dirs.size}", "Reading mod folders ${i + 1}/${dirs.size}"))
             val kids = children(ctx, uri, d.id)
-            val modFile = kids.filter { !it.isDir && it.name.endsWith(".mod", true) }.map { it.name }.sorted().firstOrNull()
+            val mods = kids.filter { !it.isDir && it.name.endsWith(".mod", true) }.map { it.name }.sorted()
+            val modFile = (if (workshop) mods.firstOrNull() else mods.firstOrNull { it.equals("${d.name}.mod", true) } ?: mods.firstOrNull())
                 ?: return@forEachIndexed
+            val id = if (workshop) d.name else kids.filter { !it.isDir && it.name.endsWith(".info", true) }
+                .sortedBy { !it.name.startsWith("_") }
+                .firstNotNullOfOrNull { f ->
+                    try {
+                        ctx.contentResolver.openInputStream(DocumentsContract.buildDocumentUriUsingTree(uri, f.id))
+                            ?.bufferedReader()?.use { r -> infoIdRegex.find(r.readText())?.groupValues?.get(1) }
+                    } catch (_: Exception) { null }
+                }
             val time = try {
                 DocumentFile.fromTreeUri(ctx, DocumentsContract.buildDocumentUriUsingTree(uri, d.id))?.lastModified() ?: 0L
             } catch (_: Exception) { 0L }
             out += ScannedMod(
                 name = modFile.dropLast(4),
-                workshopId = d.name,
+                workshopId = id,
                 localTime = time / 1000,
                 subPath = d.name,
                 hasDll = kenshiHasDll(ctx, uri, kids),

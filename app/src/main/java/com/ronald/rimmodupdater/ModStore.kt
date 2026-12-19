@@ -138,6 +138,10 @@ class ModStore(context: Context) {
 
     fun setOutputFor(game: String, uri: String) = prefs.edit().putString("outputTree_$game", uri).apply()
 
+    /** Folder mod tambahan per game (Kenshi: folder Workshop di samping folder mods). */
+    fun extraFor(game: String): String? = prefs.getString("extraTree_$game", null)
+    fun setExtraFor(game: String, uri: String?) = prefs.edit().putString("extraTree_$game", uri).apply()
+
     /** Folder Saves game (untuk played_time). */
     fun savesFor(game: String): String? = prefs.getString("savesTree_$game", null)
     fun setSavesFor(game: String, uri: String) = prefs.edit().putString("savesTree_$game", uri).apply()
