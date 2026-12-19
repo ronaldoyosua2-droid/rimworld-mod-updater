@@ -30,7 +30,7 @@ data class ModEntry(
     var remoteSize: Long = 0,
     /** Jumlah file mod di Workshop (dari cek isi). */
     var remoteFileCount: Int = 0,
-    /** Game: "rimworld" / "zomboid". */
+    /** Game: "rimworld" / "zomboid" / "kenshi". */
     var game: String = "rimworld",
     /** Awalan folder mod ini di dalam item Workshop (Zomboid: "mods/<Folder>/", RimWorld: ""). */
     var contentPrefix: String = "",
@@ -45,6 +45,8 @@ data class ModEntry(
     var isNew: Boolean = false,
     /** Mod tidak publik di Workshop (alpha / hidden / private): ditandai pink. */
     var isPrivate: Boolean = false,
+    /** Kenshi: mod berisi .dll (plugin RE_Kenshi), tidak jalan di KenshiDroid. */
+    var hasDll: Boolean = false,
 ) {
     /** Zomboid: satu item Workshop bisa berisi banyak mod, jadi tampilkan nama mod lokal. */
     val displayName: String
@@ -74,6 +76,7 @@ data class ModEntry(
         put("lastUpdatedFiles", lastUpdatedFiles)
         put("isNew", isNew)
         put("isPrivate", isPrivate)
+        put("hasDll", hasDll)
     }
 
     companion object {
@@ -101,6 +104,7 @@ data class ModEntry(
             lastUpdatedFiles = o.optInt("lastUpdatedFiles"),
             isNew = o.optBoolean("isNew"),
             isPrivate = o.optBoolean("isPrivate"),
+            hasDll = o.optBoolean("hasDll"),
         )
     }
 }

@@ -250,9 +250,19 @@ class MainActivity : AppCompatActivity() {
     private val pickOutput = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
             persist(uri)
-            store.setOutputFor(game.key, uri.toString())
-            toast(tr("Folder hasil disimpan", "Output folder saved"))
-            afterOutputPicked?.invoke()
+            val then = afterOutputPicked
+            if (game == Game.KENSHI) {
+                lifecycleScope.launch {
+                    val dir = kenshiDir(uri) ?: return@launch
+                    store.setOutputFor(game.key, dir.toString())
+                    toast(tr("Folder Kenshi disimpan", "Kenshi folder saved"))
+                    then?.invoke()
+                }
+            } else {
+                store.setOutputFor(game.key, uri.toString())
+                toast(tr("Folder hasil disimpan", "Output folder saved"))
+                then?.invoke()
+            }
         }
         afterOutputPicked = null
     }
@@ -434,6 +444,12 @@ class MainActivity : AppCompatActivity() {
                     if (i == 0) pickFolder.launch(null)
                     else pickZip.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
                 }.show()
+            else if (game == Game.KENSHI) CmdDialog(this)
+                .setTitle(tr("Folder Kenshi", "Kenshi folder"))
+                .setMessage(kenshiPickText())
+                .setNegativeButton(tr("Batal", "Cancel"), null)
+                .setPositiveButton(tr("Pilih folder", "Choose folder")) { _, _ -> pickFolder.launch(null) }
+                .show()
             else pickFolder.launch(null)
         }
         val bLink = button("[+] LINK/ID") { askAddLink() }
@@ -794,10 +810,10 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------------ played_time
 
     private fun showPlayTime() {
-        if (game == Game.ZOMBOID) {
+        if (game != Game.RIMWORLD) {
             CmdDialog(this)
-                .setTitle("played_time · ZOMBOID")
-                .setMessage(tr("Untuk Zomboid menyusul. Sekarang baru RimWorld.", "Zomboid support is coming later. RimWorld only for now."))
+                .setTitle("played_time · ${game.title.uppercase()}")
+                .setMessage(tr("Untuk ${game.title} belum tersedia. Sekarang baru RimWorld.", "Not available for ${game.title} yet. RimWorld only for now."))
                 .setPositiveButton("OK", null)
                 .show()
             return
@@ -1219,8 +1235,8 @@ class MainActivity : AppCompatActivity() {
     private class CompanionMod(val folder: String, val title: String, val tag: String, val info: String, val needsHarmony: Boolean)
 
     private fun showCompanionMods() {
-        if (game == Game.ZOMBOID) {
-            CmdDialog(this).setTitle("modsync_mods · ZOMBOID")
+        if (game != Game.RIMWORLD) {
+            CmdDialog(this).setTitle("modsync_mods · ${game.title.uppercase()}")
                 .setMessage(tr("Mod pendamping baru tersedia untuk RimWorld.", "Companion mods are RimWorld-only for now."))
                 .setPositiveButton("OK", null).show()
             return
@@ -1447,6 +1463,14 @@ class MainActivity : AppCompatActivity() {
                     "[+] LINK/ID: tempel link Workshop untuk download baru.\n\n> lalu tekan SCAN UPDATE_",
                     "[+] FOLDER : pick the Zomboid/mods folder (e.g. in Zomdroid). Workshop IDs are found automatically.\n" +
                     "[+] LINK/ID: paste a Workshop link to download a new mod.\n\n> then press SCAN UPDATE_")
+            else if (game == Game.KENSHI)
+                "> no mods loaded for KENSHI\n\n" + tr(
+                    "[+] FOLDER : pilih folder instance KenshiDroid (KenshiDroid → instances → nama instance).\n" +
+                    "             Mod Workshop dipasang di steamapps/workshop/content/233860.\n" +
+                    "[+] INSTALL: cari mod Workshop Kenshi lalu pasang.\n\n> lalu tekan SCAN UPDATE_",
+                    "[+] FOLDER : pick your KenshiDroid instance folder (KenshiDroid → instances → instance name).\n" +
+                    "             Workshop mods go to steamapps/workshop/content/233860.\n" +
+                    "[+] INSTALL: search Kenshi Workshop mods and install.\n\n> then press SCAN UPDATE_")
             else
                 "> no mods loaded for RIMWORLD\n\n" + tr(
                     "[+] FOLDER : pilih folder 1 mod, atau folder Mods berisi banyak mod.\n" +
@@ -1486,10 +1510,13 @@ class MainActivity : AppCompatActivity() {
     private fun modCard(m: ModEntry): ScanReveal {
         val hidden = StatusKind.isHidden(m.status)
         val private = isPrivateMod(m)
+        // Kenshi: plugin RE_Kenshi (.dll) tidak jalan di KenshiDroid (MeitouClient)
+        val dllWarn = m.game == Game.KENSHI.key && m.hasDll
         val accent = when {
             hidden -> Hx.PINK
             m.updateAvailable -> Hx.AMBER
             StatusKind.isFailed(m.status) -> Hx.RED
+            dllWarn -> Hx.AMBER
             else -> Hx.GREEN
         }
         val box = LinearLayout(this).apply {
@@ -1563,6 +1590,11 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, px(6), 0, px(6))
             Hx.glow(this, accent, 8f)
         })
+        if (dllWarn) box.addView(term(
+            tr("⚠ plugin .dll (RE_Kenshi): tidak jalan di KenshiDroid. Cari versi [Meitou Client] di Workshop.",
+                "⚠ .dll plugin (RE_Kenshi): won't run in KenshiDroid. Look for a [Meitou Client] version on the Workshop."),
+            10.5f, Hx.AMBER,
+        ).apply { setPadding(0, 0, 0, px(6)) })
         val label = if (m.sourceType == "none") "DOWNLOAD" else "UPDATE"
         // mod alpha/hidden (RimWorld, folder): tombol REPLACE ganti UPDATE
         val canReplace = hidden && m.game == Game.RIMWORLD.key && m.sourceType == "folder"
@@ -1666,7 +1698,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showLocalMods() {
         if (game != Game.RIMWORLD) {
-            CmdDialog(this).setTitle("local_mods · ZOMBOID")
+            CmdDialog(this).setTitle("local_mods · ${game.title.uppercase()}")
                 .setMessage(tr("local_mods baru tersedia untuk RimWorld.", "local_mods is RimWorld-only for now."))
                 .setPositiveButton("OK", null).show()
             return
@@ -2124,6 +2156,10 @@ class MainActivity : AppCompatActivity() {
                 addZomboidFolder(uri)
                 return@job
             }
+            if (game == Game.KENSHI) {
+                addKenshiFolder(uri)
+                return@job
+            }
             try {
                 val found = withContext(Dispatchers.IO) { ModFiles.scanTree(this@MainActivity, uri) }
                 if (found.isEmpty()) {
@@ -2138,6 +2174,7 @@ class MainActivity : AppCompatActivity() {
                             subPath = it.subPath,
                             localTime = it.localTime,
                             status = if (it.workshopId == null) tr("ID Workshop tidak ketemu, tekan Ubah ID", "Workshop ID not found, tap EDIT ID") else tr("Belum dicek", "Not checked"),
+                            game = game.key,
                         ))
                     }
                     store.save(mods)
@@ -2150,6 +2187,60 @@ class MainActivity : AppCompatActivity() {
             setBusy(false)
             if (visible.any { StatusKind.isUnchecked(it.status) }) checkUpdates()
         }
+    }
+
+    private fun kenshiPickText() = tr(
+        "Pilih folder instance KenshiDroid: KenshiDroid → instances → nama instance-mu.\n\nMod Workshop dipasang di steamapps/workshop/content/233860 (tempat yang sama dengan Workshop bawaan KenshiDroid). Setelah itu buka KenshiDroid → Mods: mod baru otomatis aktif.",
+        "Pick your KenshiDroid instance folder: KenshiDroid → instances → your instance name.\n\nWorkshop mods go to steamapps/workshop/content/233860 (the same place as KenshiDroid's own Workshop). Then open KenshiDroid → Mods: new mods are enabled automatically.")
+
+    /** Folder Workshop Kenshi dari folder yang dipilih; null (dengan pesan) kalau bukan instance Kenshi. */
+    private suspend fun kenshiDir(picked: Uri): Uri? {
+        val dir = withContext(Dispatchers.IO) {
+            try { ModFiles.kenshiWorkshopDir(this@MainActivity, picked) } catch (e: Exception) {
+                AppLog.e("Folder Workshop Kenshi gagal dibuat di $picked", e); null
+            }
+        }
+        if (dir == null) {
+            CmdDialog(this)
+                .setTitle(tr("Bukan folder Kenshi", "Not a Kenshi folder"))
+                .setMessage(tr("Folder itu bukan instance Kenshi (tidak ada folder data / mods / steamapps).\n\n", "That folder isn't a Kenshi instance (no data / mods / steamapps folder).\n\n") + kenshiPickText())
+                .setPositiveButton("OK", null).show()
+        } else AppLog.i("Folder Workshop Kenshi: $dir")
+        return dir
+    }
+
+    /** Tambah mod Kenshi dari folder instance KenshiDroid (folder Workshop-nya). */
+    private suspend fun addKenshiFolder(picked: Uri) {
+        val dir = kenshiDir(picked)
+        if (dir == null) { setBusy(false); return }
+        store.setOutputFor(Game.KENSHI.key, dir.toString())
+        val found = try {
+            withContext(Dispatchers.IO) { ModFiles.scanKenshi(this@MainActivity, dir) { progress(it) } }
+        } catch (e: Exception) {
+            AppLog.e("Gagal membaca folder Kenshi $dir", e)
+            toast(tr("Gagal membaca folder: ${e.message}", "Couldn't read folder: ${e.message}"))
+            setBusy(false)
+            return
+        }
+        found.forEach {
+            upsert(ModEntry(
+                workshopId = it.workshopId ?: "",
+                name = it.name,
+                sourceType = "folder",
+                sourceUri = dir.toString(),
+                subPath = it.subPath,
+                localTime = it.localTime,
+                status = tr("Belum dicek", "Not checked"),
+                game = Game.KENSHI.key,
+                hasDll = it.hasDll,
+            ))
+        }
+        store.save(mods)
+        AppLog.i("Kenshi: ${found.size} mod Workshop di $dir")
+        toast(if (found.isEmpty()) tr("Folder Kenshi tersimpan. Belum ada mod Workshop: pasang lewat [+] INSTALL.", "Kenshi folder saved. No Workshop mods yet: install some with [+] INSTALL.")
+            else tr("${found.size} mod ditambahkan", "${found.size} mods added"))
+        setBusy(false)
+        if (visible.any { StatusKind.isUnchecked(it.status) }) checkUpdates()
     }
 
     /** Tambah folder mod Project Zomboid, lalu cari ID Workshop-nya otomatis. */
@@ -2357,8 +2448,8 @@ class MainActivity : AppCompatActivity() {
     private fun addFromZips(uris: List<Uri>) {
         uris.forEach { persist(it) }
         job {
-            if (game == Game.ZOMBOID) {
-                toast(tr("File zip belum didukung untuk Project Zomboid. Pakai [+] FOLDER.", "Zip files aren't supported for Project Zomboid yet. Use [+] FOLDER."))
+            if (game != Game.RIMWORLD) {
+                toast(tr("File zip belum didukung untuk ${game.title}. Pakai [+] FOLDER.", "Zip files aren't supported for ${game.title} yet. Use [+] FOLDER."))
                 return@job
             }
             setBusy(true, tr("Membaca zip…", "Reading zip…"))
@@ -2530,8 +2621,10 @@ class MainActivity : AppCompatActivity() {
         lastRescan = System.currentTimeMillis()
         if (mergeLinkDuplicates() > 0) renderList()
         val g = game
-        val roots = mods.filter { it.game == g.key && it.sourceType == "folder" && it.sourceUri != null && it.subPath.isNotBlank() }
-            .mapNotNull { it.sourceUri }.distinct()
+        val roots = (mods.filter { it.game == g.key && it.sourceType == "folder" && it.sourceUri != null && it.subPath.isNotBlank() }
+            .mapNotNull { it.sourceUri } +
+            // Kenshi: folder Workshop instance juga dibaca walau belum ada mod (mod dari Workshop bawaan KenshiDroid)
+            (if (g == Game.KENSHI) listOfNotNull(store.outputFor(g.key)) else emptyList())).distinct()
         var added = 0
         var gone = 0
         val goneText = tr("Gagal: folder mod tidak ada di HP (sudah dicek ulang). Tekan DEL untuk buang dari daftar.",
@@ -2556,7 +2649,7 @@ class MainActivity : AppCompatActivity() {
             if (names.any { it !in knownNames }) {
                 val scanned = withContext(Dispatchers.IO) {
                     try {
-                        if (g == Game.ZOMBOID) ModFiles.scanZomboid(this@MainActivity, uri) else ModFiles.scanTree(this@MainActivity, uri)
+                        ModFiles.scanFor(g, this@MainActivity, uri)
                     } catch (e: Exception) {
                         AppLog.w("Baca ulang folder gagal: ${e.message}"); emptyList()
                     }
@@ -2581,6 +2674,7 @@ class MainActivity : AppCompatActivity() {
                         game = g.key,
                         modId = sm.modId,
                         isNew = true,
+                        hasDll = sm.hasDll,
                     )
                     added++
                     if (busy) panel.log("NEW", sm.name, "✓")
@@ -3026,6 +3120,7 @@ class MainActivity : AppCompatActivity() {
             CmdDialog(this)
                 .setTitle(tr("Pilih folder mod", "Choose mod folder"))
                 .setMessage(if (game == Game.ZOMBOID) tr("Pilih folder Zomboid/mods milik Zomdroid. Mod akan dipasang di sana.", "Pick Zomdroid's Zomboid/mods folder. Mods will be installed there.")
+                    else if (game == Game.KENSHI) kenshiPickText()
                     else tr("Pilih folder Mods RimWorld (RimDroid). Mod akan dipasang di sana.", "Pick RimWorld's Mods folder (RimDroid). Mods will be installed there."))
                 .setPositiveButton(tr("Pilih", "Choose")) { _, _ -> afterOutputPicked = { installMods(list) }; pickOutput.launch(null) }
                 .setNegativeButton(tr("Batal", "Cancel"), null).show()
@@ -3081,6 +3176,7 @@ class MainActivity : AppCompatActivity() {
                             lastUpdated = System.currentTimeMillis(),
                             lastUpdatedFiles = tmp.lastUpdatedFiles,
                             coverageChecked = true,
+                            hasDll = tmp.hasDll,
                         ))
                     }
                     ok++
@@ -3382,6 +3478,7 @@ class MainActivity : AppCompatActivity() {
                 .setTitle(tr("Pilih folder hasil", "Choose output folder"))
                 .setMessage(
                     if (game == Game.ZOMBOID) tr("Mod dari link akan disimpan di folder yang kamu pilih. Pilih folder Zomboid/mods milik Zomdroid supaya langsung terpasang.", "Mods from links are saved to the folder you choose. Pick Zomdroid's Zomboid/mods folder so they're installed right away.")
+                    else if (game == Game.KENSHI) kenshiPickText()
                     else tr("Mod dari link akan disimpan di folder yang kamu pilih (misalnya Download/RimMods).", "Mods from links are saved to the folder you choose (for example Download/RimMods).")
                 )
                 .setPositiveButton(tr("Pilih", "Choose")) { _, _ ->
@@ -3636,11 +3733,16 @@ class MainActivity : AppCompatActivity() {
                             bytesBefore += sub.sumOf { it.length() }
                         }
                     } else {
-                        val folderName = ModFiles.safeFolderName(m.displayName, m.workshopId)
+                        // Kenshi: folder Workshop bernama ID item (steamapps/workshop/content/233860/<ID>)
+                        val folderName = if (m.game == Game.KENSHI.key) m.workshopId else ModFiles.safeFolderName(m.displayName, m.workshopId)
                         ModFiles.writeNewFolder(this@MainActivity, out, folderName, work, copyLog(onProgress), copyCb)
                         written?.add(folderName)
                     }
                 }
+            }
+            if (m.game == Game.KENSHI.key) {
+                m.hasDll = if (!partial) work.walkTopDown().maxDepth(2).any { it.isFile && it.name.endsWith(".dll", true) }
+                    else target?.let { ModFiles.kenshiHasDll(this@MainActivity, it) } ?: m.hasDll
             }
             val cpSecs = (System.currentTimeMillis() - c0) / 1000
             panel.log("TIME", "download ${fmtDur(dlSecs)} · copy ${fmtDur(cpSecs)}", "✓")

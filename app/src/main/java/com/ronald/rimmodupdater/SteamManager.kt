@@ -45,6 +45,13 @@ object SteamManager {
     /** App ID game yang sedang aktif (RimWorld 294100 / Project Zomboid 108600). */
     @Volatile var appId: Int = Game.RIMWORLD.appId
 
+    /** Mod sebesar ini atau lebih di-download dengan jalur paralel lebih sedikit (hemat memori). */
+    private const val BIG_MOD_BYTES = 50L * 1024 * 1024
+    /** Jumlah download isi mod yang sedang berjalan (untuk penangan memori habis di AppLog). */
+    val downloadsActive = java.util.concurrent.atomic.AtomicInteger(0)
+    /** Diset AppLog kalau jalur download (OkHttp) kehabisan memori: download diulang lebih pelan, bukan crash. */
+    @Volatile var oomDuringDownload = false
+
     private var client: SteamClient? = null
     private var manager: CallbackManager? = null
     private var user: SteamUser? = null
@@ -391,7 +398,7 @@ object SteamManager {
         val count = ModFiles.downloadedFiles(dir).size
         AppLog.i("Download $workshopId selesai: $count file")
         if (count == 0) {
-            throw Exception(tr("Download selesai tapi tidak ada file. Mungkin akunmu tidak punya RimWorld, atau mod-nya dihapus.", "Download finished but no files arrived. Your account may not own the game, or the mod was removed."))
+            throw Exception(tr("Download selesai tapi tidak ada file. Mungkin akunmu tidak punya game-nya, atau mod-nya dihapus.", "Download finished but no files arrived. Your account may not own the game, or the mod was removed."))
         }
         return partial
     }
@@ -587,6 +594,77 @@ object SteamManager {
         if (!loggedIn || client?.isConnected != true) ensureLoggedIn(ctx)
         val c = client ?: throw LoginRequired()
 
+        // Download HANYA konten item ini (UGC = manifest-nya sendiri). Lewat PubFileItem, sebuah koleksi
+        // ikut men-download semua isinya sekaligus → memori habis → crash (mis. "LFS Mods", 29 mod).
+        var details = try { WorkshopApi.getDetails(listOf(workshopId.toString()))[workshopId.toString()] } catch (e: Exception) {
+            AppLog.w("Detail $workshopId gagal dibaca (${e.message}), pakai cara lama"); null
+        }
+        // mod tidak publik (alpha / hidden): ambil detail lewat akun yang login
+        if (details?.ok != true && loggedIn && !anonymous) {
+            accountDetails(appId, listOf(workshopId.toString()))[workshopId.toString()]?.takeIf { it.ok }?.let {
+                AppLog.i("Mod $workshopId tidak publik, download lewat akun")
+                details = it
+            }
+        }
+        val det = details
+        if (det != null && det.ok && WorkshopApi.hasNoContent(det)) {
+            throw CollectionException(workshopId)
+        }
+        // Anonymous: jalur UGC (lancar untuk mod publik). Akun: jalur Published File, karena jalur UGC
+        // menanyakan RemoteStorage dulu dan permintaan itu bisa tidak dijawab (timeout 10 dtk) untuk mod hidden.
+        // Koleksi sudah diblokir di atas, jadi Published File tidak akan men-download isi koleksi.
+        val ugc = if (!anonymous) null else details?.contentId?.toULongOrNull()?.toLong()?.takeIf { it != 0L }
+        AppLog.i("Download $workshopId lewat ${if (ugc != null) "UGC (anonymous)" else "Published File (${if (anonymous) "anonymous" else "akun"})"}")
+
+        // Banyak permintaan paralel = cepat untuk mod kecil, tapi mod besar (musik, tekstur) punya potongan ~1 MB:
+        // 48 potongan besar sekaligus menghabiskan memori (crash P-Music). Mod besar: 8 jalur, lalu 4 kalau tetap habis.
+        val size = det?.fileSize ?: 0L
+        val first = when {
+            manifestOnly -> 48
+            size >= BIG_MOD_BYTES -> 8
+            size <= 0L -> 16
+            else -> 48
+        }
+        val lanes = if (manifestOnly) listOf(first) else listOf(first, 4).distinct()
+        if (!manifestOnly) AppLog.i("Download $workshopId: ${if (size > 0) "${size / (1024 * 1024)} MB" else "ukuran ?"}, $first jalur paralel")
+        if (!manifestOnly) downloadsActive.incrementAndGet()
+        try {
+            lanes.forEachIndexed { attempt, maxDl ->
+                oomDuringDownload = false
+                try {
+                    return@withContext runOnce(c, workshopId, dir, manifestOnly, ugc, maxDl, onlyFiles, onStatus, onFraction, onChunk, onFile)
+                } catch (e: Throwable) {
+                    val oom = oomDuringDownload || e is OutOfMemoryError || e.cause is OutOfMemoryError
+                    if (!oom || attempt == lanes.lastIndex || e is kotlinx.coroutines.CancellationException) {
+                        if (oom) throw Exception(tr("Memori HP tidak cukup untuk mod sebesar ini", "Not enough phone memory for a mod this big"), e)
+                        throw e
+                    }
+                    AppLog.w("Memori hampir habis saat download $workshopId ($maxDl jalur): diulang dengan ${lanes[attempt + 1]} jalur")
+                    onStatus(tr("Memori hampir habis, diulang lebih pelan…", "Memory almost full, retrying slower…"))
+                    System.gc()
+                    delay(1500)
+                }
+            }
+            false
+        } finally {
+            if (!manifestOnly) downloadsActive.decrementAndGet()
+            oomDuringDownload = false
+        }
+    }
+
+    private suspend fun runOnce(
+        c: SteamClient,
+        workshopId: Long,
+        dir: File,
+        manifestOnly: Boolean,
+        ugc: Long?,
+        maxDl: Int,
+        onlyFiles: Set<String>?,
+        onStatus: (String) -> Unit,
+        onFraction: (Float) -> Unit,
+        onChunk: (Long) -> Unit,
+        onFile: (String) -> Unit,
+    ): Boolean {
         val done = CompletableDeferred<Unit>()
         val activity = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
 
@@ -596,7 +674,7 @@ object SteamManager {
             licenses = licenses,
             debug = true,
             useLanCache = false,
-            maxDownloads = 48, // potongan mod kecil-kecil: banyak permintaan paralel = jauh lebih cepat
+            maxDownloads = maxDl,
             maxDecompress = 4,
             maxFileWrites = 1,
         )
@@ -634,28 +712,6 @@ object SteamManager {
 
         val partial = onlyFiles != null && restrictFiles(dd, onlyFiles)
 
-        // Download HANYA konten item ini (UGC = manifest-nya sendiri). Lewat PubFileItem, sebuah koleksi
-        // ikut men-download semua isinya sekaligus → memori habis → crash (mis. "LFS Mods", 29 mod).
-        var details = try { WorkshopApi.getDetails(listOf(workshopId.toString()))[workshopId.toString()] } catch (e: Exception) {
-            AppLog.w("Detail $workshopId gagal dibaca (${e.message}), pakai cara lama"); null
-        }
-        // mod tidak publik (alpha / hidden): ambil detail lewat akun yang login
-        if (details?.ok != true && loggedIn && !anonymous) {
-            accountDetails(appId, listOf(workshopId.toString()))[workshopId.toString()]?.takeIf { it.ok }?.let {
-                AppLog.i("Mod $workshopId tidak publik, download lewat akun")
-                details = it
-            }
-        }
-        val det = details
-        if (det != null && det.ok && WorkshopApi.hasNoContent(det)) {
-            throw CollectionException(workshopId)
-        }
-        // Anonymous: jalur UGC (lancar untuk mod publik). Akun: jalur Published File, karena jalur UGC
-        // menanyakan RemoteStorage dulu dan permintaan itu bisa tidak dijawab (timeout 10 dtk) untuk mod hidden.
-        // Koleksi sudah diblokir di atas, jadi Published File tidak akan men-download isi koleksi.
-        val ugc = if (!anonymous) null else details?.contentId?.toULongOrNull()?.toLong()?.takeIf { it != 0L }
-        AppLog.i("Download $workshopId lewat ${if (ugc != null) "UGC (anonymous)" else "Published File (${if (anonymous) "anonymous" else "akun"})"}")
-
         try {
             dd.add(
                 if (ugc != null) UgcItem(
@@ -679,18 +735,20 @@ object SteamManager {
             val limit = if (manifestOnly) 90_000L else 180_000L
             while (!done.isCompleted) {
                 delay(300)
+                if (oomDuringDownload) throw OutOfMemoryError("memori habis di jalur download")
                 if (System.currentTimeMillis() - activity.get() > limit) {
                     throw Exception(tr("Steam tidak merespons (macet ${limit / 1000} detik)", "Steam is not responding (stalled ${limit / 1000} s)"))
                 }
             }
             done.await()
+            if (oomDuringDownload) throw OutOfMemoryError("memori habis di jalur download")
         } finally {
             try {
                 dd.close()
             } catch (_: Exception) {
             }
         }
-        partial
+        return partial
     }
 
     /** Item Workshop tanpa konten sendiri: koleksi / paket berisi mod lain. Tidak di-download langsung. */

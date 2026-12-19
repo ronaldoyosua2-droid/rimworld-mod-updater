@@ -8,7 +8,8 @@ import android.widget.TextView
 /** Game yang didukung. */
 enum class Game(val key: String, val appId: Int, val title: String, val short: String) {
     RIMWORLD("rimworld", 294100, "RimWorld", "RW"),
-    ZOMBOID("zomboid", 108600, "Project Zomboid", "PZ");
+    ZOMBOID("zomboid", 108600, "Project Zomboid", "PZ"),
+    KENSHI("kenshi", 233860, "Kenshi", "KS");
 
     companion object {
         fun of(key: String?): Game = entries.firstOrNull { it.key == key } ?: RIMWORLD

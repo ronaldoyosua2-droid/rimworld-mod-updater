@@ -51,6 +51,13 @@ object AppLog {
         // Tangkap crash: tulis ke log sebelum aplikasi tertutup.
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            // memori habis di jalur download (OkHttp / DepotDownloader) saat mod besar di-download:
+            // jangan tutup aplikasi, download itu diulang dengan jalur paralel lebih sedikit
+            if (e is OutOfMemoryError && SteamManager.downloadsActive.get() > 0 && t !== android.os.Looper.getMainLooper().thread) {
+                SteamManager.oomDuringDownload = true
+                try { write("WARN", "Memori habis di thread '${t.name}' saat download: diulang lebih pelan (bukan crash)") } catch (_: Throwable) {}
+                return@setDefaultUncaughtExceptionHandler
+            }
             try {
                 val text = "CRASH di thread '${t.name}'\n${stack(e)}"
                 write("FATAL", text)
