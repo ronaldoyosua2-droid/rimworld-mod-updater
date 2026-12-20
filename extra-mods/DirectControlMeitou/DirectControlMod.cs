@@ -89,7 +89,6 @@ public sealed class DirectControlMod : IMod
     double _lastFrame, _lastOrder;
     Vector2 _lastDir;
     float _dist = -1, _distSetting = -1, _placedDist;
-    long _wheelTick = -1;
 
     // what the world was last told
     CharacterId _manualFor;
@@ -240,7 +239,12 @@ public sealed class DirectControlMod : IMod
             _yawGoal = Wrap(_yawGoal + Wrap(camYaw - _yaw));
             _pitchGoal = Math.Clamp(_pitchGoal + (camPitch - _pitch), -0.2f, 1.2f);
             if (!rig.IsFree && !_firstPerson && _placedDist > 0)
-                _dist = Math.Clamp(_dist * (rig.Strategy.Distance / _placedDist), KenshiCameraMin, 120);
+            {
+                float ratio = rig.Strategy.Distance / _placedDist;
+                _dist = Math.Clamp(_dist * ratio, KenshiCameraMin, 120);
+                // zoomed in to the nearest: first person
+                if (ratio < 0.999f && _dist <= KenshiCameraMin + 0.5f) { _firstPerson = true; Notice(f, "first person"); }
+            }
         }
         Zoom(f, session, rig);
 
@@ -288,14 +292,7 @@ public sealed class DirectControlMod : IMod
     /// </summary>
     void Zoom(ModFrame f, ClientSession session, CameraRig rig)
     {
-        if (!_firstPerson)
-        {
-            if (f.Tick == _wheelTick) return;   // the wheel is the tick's: read once a tick
-            _wheelTick = f.Tick;
-            if (session.Input.Wheel > 0 && _dist <= KenshiCameraMin + 0.5f) { _firstPerson = true; Notice(f, "first person"); }
-            return;
-        }
-        if (!rig.IsFree) return;
+        if (!_firstPerson || !rig.IsFree) return;
         try
         {
             const BindingFlags priv = BindingFlags.Instance | BindingFlags.NonPublic;
@@ -304,7 +301,7 @@ public sealed class DirectControlMod : IMod
             if (_speedStepField?.GetValue(rig.Free) is not int notches || notches == 0) return;
             _speedStepField.SetValue(rig.Free, 0);
             _speedShownField?.SetValue(rig.Free, 0f);
-            if (notches < 0) { _firstPerson = false; _dist = KenshiCameraMin + 2; Notice(f, "third person"); }
+            if (notches < 0) { _firstPerson = false; _dist = KenshiCameraMin + 4; Notice(f, "third person"); }
         }
         catch (Exception e)
         {
