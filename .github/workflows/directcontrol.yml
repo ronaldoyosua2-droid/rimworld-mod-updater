@@ -1,0 +1,41 @@
+name: Direct Control (Meitou) build
+on:
+  push:
+    branches: [ directcontrol ]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: MeitouClient (KenshiDroid's fork, branch android)
+        uses: actions/checkout@v4
+        with:
+          repository: udarmolota/MeitouClient
+          ref: android
+          path: meitou
+          lfs: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - name: Build the mod
+        run: |
+          cd extra-mods/DirectControlMeitou
+          dotnet build DirectControlMeitou.csproj -c Release -p:MeitouSrc=$GITHUB_WORKSPACE/meitou -o out -nologo -v:m
+          ls -la out
+      - name: Package
+        run: |
+          set -e
+          D=pkg/DirectControlMeitou
+          mkdir -p $D
+          cp extra-mods/DirectControlMeitou/out/DirectControlMeitou.dll $D/
+          cp extra-mods/DirectControlMeitou/meitou.json $D/
+          # empty data mod: file type 16, version 1, four empty strings, nextId 0, 0 records
+          python3 -c "import struct;open('$D/DirectControlMeitou.mod','wb').write(struct.pack('<6i2i',16,1,0,0,0,0,0,0))"
+          cp extra-mods/DirectControlMeitou/README.txt $D/
+          cd pkg && zip -r ../DirectControlMeitou.zip DirectControlMeitou && cd ..
+          unzip -l DirectControlMeitou.zip
+          echo "ZIPB64_BEGIN"; base64 -w 0 DirectControlMeitou.zip; echo; echo "ZIPB64_END"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DirectControlMeitou
+          path: DirectControlMeitou.zip

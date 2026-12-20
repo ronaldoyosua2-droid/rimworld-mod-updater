@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Code mod for MeitouClient (KenshiDroid's engine). Built against udarmolota/MeitouClient (branch android, v0.28.1). -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>DirectControlMeitou</AssemblyName>
+    <RootNamespace>DirectControlMeitou</RootNamespace>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- the game supplies these: reference only, never copy -->
+    <ProjectReference Include="$(MeitouSrc)/src/Meitou.Game/Meitou.Game.csproj" Private="false" ExcludeAssets="all" />
+    <ProjectReference Include="$(MeitouSrc)/src/Meitou.Simulation/Meitou.Simulation.csproj" Private="false" ExcludeAssets="all" />
+    <ProjectReference Include="$(MeitouSrc)/src/Meitou.Core/Meitou.Core.csproj" Private="false" ExcludeAssets="all" />
+    <ProjectReference Include="$(MeitouSrc)/src/Meitou.Data/Meitou.Data.csproj" Private="false" ExcludeAssets="all" />
+  </ItemGroup>
+</Project>
