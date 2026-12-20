@@ -1,4 +1,4 @@
-// Direct Control (Meitou) — stage 1: WASD movement and a third / first person camera for KenshiDroid (MeitouClient).
+// Direct Control (Meitou) — stage 1: WASD movement and a third / first person camera; stage 2: manual block and dodge for KenshiDroid (MeitouClient).
 // Written for MeitouClient v0.28.1 (udarmolota/MeitouClient, branch android). Not a copy of the RE_Kenshi plugin: a new mod on Meitou's API.
 using System;
 using System.Collections.Generic;
@@ -8,8 +8,11 @@ using System.Reflection;
 using Meitou.Game.Host;
 using Meitou.Game.Host.Cameras;
 using Meitou.Game.Host.Input;
+using Meitou.Data.Gameplay;
+using Meitou.Data.Gameplay.Combat;
 using Meitou.Modding;
 using Meitou.Simulation;
+using Meitou.Simulation.Combat;
 
 namespace DirectControlMeitou;
 
@@ -34,6 +37,9 @@ public sealed class DcSettings
     [Setting("Camera smoothing", Hint = "0 = stuck to the character, higher = softer follow and turning", Min = 0, Max = 10, Step = 1)]
     public int Smoothing { get; set; } = 2;
 
+    [Setting("Dodge: timing window (seconds)", Hint = "how long after pressing dodge a blow is dodged", Min = 0.2, Max = 0.8, Step = 0.05)]
+    public float DodgeWindow { get; set; } = 0.4f;
+
     [Setting("Show notices", Hint = "a line at the top when Direct Control turns on or off")]
     public bool Notices { get; set; } = true;
 }
@@ -45,7 +51,12 @@ public sealed class DirectControlMod : IMod
     ModContext _c = null!;
 
     // set by the key presses (host thread), applied in the next frame
-    volatile bool _toggleAsked, _viewAsked;
+    volatile bool _toggleAsked, _viewAsked, _dodgeAsked;
+    ModKeyAction? _blockKey;
+
+    // what the world was last told about the controlled character's defence (stage 2)
+    CharacterId _manualFor;
+    bool _manualSent, _holdSent;
 
     bool _on, _firstPerson, _moving, _aimSet;
     CharacterId _controlled;
@@ -72,8 +83,11 @@ public sealed class DirectControlMod : IMod
         c.AddSettings(_s);
         c.AddKeyAction("toggle", "Direct Control on/off", _ => _toggleAsked = true, Binding.Of(Key.V));
         c.AddKeyAction("view", "Direct Control: third / first person", _ => _viewAsked = true, Binding.Of(Key.X));
+        _blockKey = c.AddKeyAction("block", "Direct Control: hold to block", _ => { }, Binding.Of(Key.G));
+        c.AddKeyAction("dodge", "Direct Control: dodge", _ => _dodgeAsked = true, Binding.Of(Key.Z));
+        c.AddSystem("guard", _ => new GuardSystem(), SystemAnchor.End);
         c.AddFrame(OnFrame);
-        c.Log("loaded: V = on/off, X = third/first person, move keys = walk");
+        c.Log("loaded: V = on/off, X = third/first person, move keys = walk, G = hold to block, Z = dodge");
     }
 
     void OnFrame(ModFrame f)
@@ -139,8 +153,48 @@ public sealed class DirectControlMod : IMod
         _follow = Vector3.Lerp(_follow, pos, k);
         PlaceCamera(rig, _follow);
 
+        Defend(f, shown);
         if (!f.Paused) Steer(f, session, shown, now.Position);
     }
+
+    /// <summary>
+    /// Stage 2: tell the world the controlled character defends by hand (no automatic blocks or dodges), whether the block key is held, and
+    /// when the dodge key was pressed. The world decides each blow in <see cref="GuardSystem"/>.
+    /// </summary>
+    void Defend(ModFrame f, CharacterId who)
+    {
+        if (!_manualSent || _manualFor != who)
+        {
+            ReleaseManual(f);
+            Send(f, who, GuardCommand.Manual, true);
+            _manualFor = who;
+            _manualSent = true;
+            _holdSent = false;
+        }
+        bool held = _blockKey?.Held ?? false;
+        if (held != _holdSent)
+        {
+            Send(f, who, GuardCommand.Hold, held);
+            _holdSent = held;
+        }
+        if (_dodgeAsked)
+        {
+            _dodgeAsked = false;
+            Send(f, who, GuardCommand.Dodge, true, _s.DodgeWindow);
+        }
+    }
+
+    void ReleaseManual(ModFrame f)
+    {
+        _dodgeAsked = false;
+        if (!_manualSent) return;
+        Send(f, _manualFor, GuardCommand.Manual, false);
+        _manualSent = false;
+        _holdSent = false;
+    }
+
+    void Send(ModFrame f, CharacterId who, int kind, bool flag, float seconds = 0) =>
+        _c.Enqueue(new GuardCommand(who, kind, flag, seconds) { Tick = f.Tick });
 
     void TurnOn(ModFrame f, CameraRig rig)
     {
@@ -158,6 +212,7 @@ public sealed class DirectControlMod : IMod
     void TurnOff(ModFrame f, CameraRig rig, string why)
     {
         StopMoving(f);
+        ReleaseManual(f);
         _on = false;
         // back to the strategy camera, its pivot where the view meets the ground
         if (rig.IsFree) rig.TakeOver(rig.Current, true);
@@ -329,5 +384,101 @@ public sealed class DirectControlMod : IMod
             f.Notify("Direct Control: this KenshiDroid version isn't supported yet (see the log)", true);
             return null;
         }
+    }
+}
+
+
+/// <summary>
+/// The controlled character's defence by hand: <see cref="Manual"/> on/off, block key <see cref="Hold"/> held/released, <see cref="Dodge"/> pressed
+/// (a window of <see cref="Seconds"/> game seconds). Queued by the frame, handled by <see cref="GuardSystem"/> at the next tick.
+/// </summary>
+public sealed record GuardCommand(CharacterId Who, int Kind, bool Flag, float Seconds) : SimCommand
+{
+    public const int Manual = 0, Hold = 1, Dodge = 2;
+}
+
+/// <summary>
+/// Decides the controlled character's defence against each blow (MeitouClient's defence filter): with Direct Control on it never blocks or dodges
+/// on its own; holding the block key lets the game's own block roll stand (weapon, skill and animation as usual); a blow within the dodge window
+/// is dodged with a dodge technique of its weapon's moves. Everyone else defends as the game decides.
+/// </summary>
+sealed class GuardSystem : ITickSystem, ICombatDefenceFilter
+{
+    sealed class Guard
+    {
+        public bool Holding;
+        public long DodgeUntil = -1;
+    }
+
+    // written only in Inputs (the serial input phase), read in the combat act phase: never at the same time
+    readonly Dictionary<CharacterId, Guard> _guards = new();
+    IReadOnlyList<CombatTechnique>? _techniques;
+
+    public void Inputs(World world, IReadOnlyList<SimCommand> commands)
+    {
+        _techniques ??= FindTechniques(world);
+        foreach (var command in commands)
+        {
+            if (command is not GuardCommand g) continue;
+            switch (g.Kind)
+            {
+                case GuardCommand.Manual:
+                    if (g.Flag) _guards[g.Who] = new Guard();
+                    else _guards.Remove(g.Who);
+                    break;
+                case GuardCommand.Hold:
+                    if (_guards.TryGetValue(g.Who, out var held)) held.Holding = g.Flag;
+                    break;
+                case GuardCommand.Dodge:
+                    if (_guards.TryGetValue(g.Who, out var dodging))
+                        dodging.DodgeUntil = world.Tick + (long)MathF.Ceiling(g.Seconds / Math.Max(world.TickSeconds, 1e-4f));
+                    break;
+            }
+        }
+    }
+
+    static IReadOnlyList<CombatTechnique>? FindTechniques(World world)
+    {
+        foreach (var system in world.Systems)
+            if (system is CombatSystem combat) return combat.Techniques;
+        return null;
+    }
+
+    public int Defence(World world, in DefenceChoiceAsk ask)
+    {
+        if (!_guards.TryGetValue(ask.Defender, out var guard)) return ask.Technique;
+        if (ask.Stumbling) return ask.Technique;   // breaking out of a stumble stays the game's
+        if (guard.DodgeUntil >= ask.Tick)
+        {
+            int dodge = DodgeFor(ask.Technique);
+            if (dodge >= 0) return dodge;
+        }
+        return guard.Holding ? ask.Technique : -1;
+    }
+
+    /// <summary>A dodge technique of the same moves as the game's pick (its weapon kinds or creature), the most likely one; -1 for none.</summary>
+    int DodgeFor(int gamePick)
+    {
+        var all = _techniques;
+        if (all is null) return -1;
+        CombatTechnique? like = gamePick >= 0 && gamePick < all.Count ? all[gamePick] : null;
+        int best = Best(all, t => like is null ? (t.Kinds & WeaponKinds.Unarmed) != 0 && t.Animal < 9
+            : like.Animal >= 9 ? t.Animal == like.Animal : t.Animal < 9 && (t.Kinds & like.Kinds) != 0, like?.IsProne ?? false);
+        if (best < 0 && like is not null && like.Animal < 9)
+            best = Best(all, t => t.Animal < 9 && (t.Kinds & WeaponKinds.Unarmed) != 0, like.IsProne);
+        return best;
+    }
+
+    static int Best(IReadOnlyList<CombatTechnique> all, Func<CombatTechnique, bool> fits, bool prone)
+    {
+        int best = -1;
+        float chance = float.MinValue;
+        for (int i = 0; i < all.Count; i++)
+        {
+            var t = all[i];
+            if (!t.IsDodge || t.IsStumbleDodge || t.Disabled || t.IsProne != prone || !fits(t)) continue;
+            if (t.Chance > chance) { chance = t.Chance; best = i; }
+        }
+        return best;
     }
 }
