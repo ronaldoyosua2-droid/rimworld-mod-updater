@@ -1,29 +1,32 @@
-// Direct Control (Meitou) — stage 1: WASD movement and a third / first person camera; stage 2: manual block and dodge for KenshiDroid (MeitouClient).
-// Written for MeitouClient v0.28.1 (udarmolota/MeitouClient, branch android). Not a copy of the RE_Kenshi plugin: a new mod on Meitou's API.
+// Direct Control (Meitou) for KenshiDroid (MeitouClient): WASD movement, a third / first person camera, attacks by key, block / perfect block /
+// dodge, squad follow. Written for MeitouClient v0.28.1 (udarmolota/MeitouClient, branch android). Not a copy of the RE_Kenshi plugin: a new mod
+// on Meitou's code-mod API.
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Numerics;
 using System.Reflection;
+using Meitou.Data.Gameplay;
+using Meitou.Data.Gameplay.Combat;
 using Meitou.Game.Host;
 using Meitou.Game.Host.Cameras;
 using Meitou.Game.Host.Input;
-using Meitou.Data.Gameplay;
-using Meitou.Data.Gameplay.Combat;
 using Meitou.Modding;
 using Meitou.Simulation;
 using Meitou.Simulation.Combat;
+using Meitou.Simulation.Player;
 
 namespace DirectControlMeitou;
 
 /// <summary>The mod's settings (Settings → Mods → Direct Control).</summary>
 public sealed class DcSettings
 {
-    [Setting("Third person: camera distance", Hint = "the starting distance; pinch / wheel zooms while playing", Min = 12, Max = 120, Step = 1)]
-    public float Distance { get; set; } = 38;
+    [Setting("Third person: camera distance", Hint = "the starting distance; pinch / wheel zooms while playing", Min = 10, Max = 120, Step = 1)]
+    public float Distance { get; set; } = 30;
 
-    [Setting("Third person: look-at height", Hint = "18 = a character's height", Min = 4, Max = 40, Step = 1)]
-    public float LookHeight { get; set; } = 15;
+    [Setting("Third person: camera angle", Hint = "how far the camera looks down (degrees)", Min = 0, Max = 45, Step = 1)]
+    public float Angle { get; set; } = 14;
 
     [Setting("First person: eye height", Min = 10, Max = 24, Step = 0.5)]
     public float EyeHeight { get; set; } = 15.5f;
@@ -37,43 +40,65 @@ public sealed class DcSettings
     [Setting("Camera smoothing", Hint = "0 = stuck to the character, higher = softer follow and turning", Min = 0, Max = 10, Step = 1)]
     public int Smoothing { get; set; } = 2;
 
+    [Setting("Hard defence", Hint = "off (Assist): the character still blocks and dodges by itself; on: only when you press block / dodge")]
+    public bool HardDefence { get; set; }
+
+    [Setting("Perfect block: timing window (seconds)", Hint = "tap block this long before a blow lands for a sure block", Min = 0.1, Max = 0.5, Step = 0.05)]
+    public float PerfectWindow { get; set; } = 0.25f;
+
     [Setting("Dodge: timing window (seconds)", Hint = "how long after pressing dodge a blow is dodged", Min = 0.2, Max = 0.8, Step = 0.05)]
     public float DodgeWindow { get; set; } = 0.4f;
 
-    [Setting("Show notices", Hint = "a line at the top when Direct Control turns on or off")]
+    [Setting("Attack: swing window (seconds)", Hint = "how long one attack press lets the character start a swing", Min = 0.2, Max = 1.5, Step = 0.05)]
+    public float SwingWindow { get; set; } = 0.6f;
+
+    [Setting("Attack: reach to pick a target", Hint = "how far in front of the camera an enemy is picked (world units)", Min = 20, Max = 150, Step = 5)]
+    public float TargetRange { get; set; } = 60;
+
+    [Setting("Attack anyone", Hint = "off: the attack key only goes for enemies; on: anyone in front, townsfolk too (they and their faction will fight back)")]
+    public bool AttackAnyone { get; set; }
+
+    [Setting("Swing at the air", Hint = "the attack key with no target plays a swing (animation only, it hits nothing)")]
+    public bool AirSwing { get; set; } = true;
+
+    [Setting("Squad follows", Hint = "your other selected characters follow the one you control")]
+    public bool SquadFollows { get; set; } = true;
+
+    [Setting("Show notices", Hint = "short lines at the top: on/off, block, perfect, dodge, attack")]
     public bool Notices { get; set; } = true;
 }
 
 public sealed class DirectControlMod : IMod
 {
+    const float CharacterHeight = 18;
+
     readonly DcSettings _s = new();
     readonly Stopwatch _clock = Stopwatch.StartNew();
     ModContext _c = null!;
+    GuardSystem? _guard;   // the running world's (a new game or a load builds a new one)
 
     // set by the key presses (host thread), applied in the next frame
-    volatile bool _toggleAsked, _viewAsked, _dodgeAsked;
+    volatile bool _toggleAsked, _viewAsked, _dodgeAsked, _attackAsked, _blockPressed;
     ModKeyAction? _blockKey;
 
-    // what the world was last told about the controlled character's defence (stage 2)
-    CharacterId _manualFor;
-    bool _manualSent, _holdSent;
-
-    bool _on, _firstPerson, _moving, _aimSet;
+    bool _on, _firstPerson, _moving, _aimSet, _broken;
     CharacterId _controlled;
-    float _yaw, _pitch;            // the view drawn (smoothed)
-    float _yawGoal, _pitchGoal;    // where the player's turning wants it
-    Vector3 _follow;               // the smoothed point the camera follows
+    float _yaw, _pitch, _yawGoal, _pitchGoal;
+    Vector3 _follow;
     bool _followSet;
-    double _lastFrame;
-    float _dist = -1;              // the zoomed third person distance (kept while the game runs)
-    float _distSetting = -1;       // the setting it last started from
-    double _lastOrder;
+    double _lastFrame, _lastOrder;
     Vector2 _lastDir;
-    bool _broken;
+    float _dist = -1, _distSetting = -1, _placedDist;
+    long _wheelTick = -1;
 
-    static FieldInfo? _hostField;
+    // what the world was last told
+    CharacterId _manualFor;
+    bool _manualSent, _holdSent, _blockStance, _rightHeld;
+    double _swingUntil = -1;
+    List<CharacterId> _followers = new();
+
+    static FieldInfo? _hostField, _speedStepField, _speedShownField, _cameraSyncField;
     static MemberInfo? _sessionMember;
-    static FieldInfo? _speedStepField, _speedShownField, _cameraSyncField;
     static MethodInfo? _applyCamera;
     object? _host;
 
@@ -83,14 +108,18 @@ public sealed class DirectControlMod : IMod
         c.AddSettings(_s);
         c.AddKeyAction("toggle", "Direct Control on/off", _ => _toggleAsked = true, Binding.Of(Key.V));
         c.AddKeyAction("view", "Direct Control: third / first person", _ => _viewAsked = true, Binding.Of(Key.X));
-        _blockKey = c.AddKeyAction("block", "Direct Control: hold to block", _ => { }, Binding.Of(Key.G));
+        c.AddKeyAction("attack", "Direct Control: attack", _ => _attackAsked = true, Binding.Of(Key.U));
+        _blockKey = c.AddKeyAction("block", "Direct Control: block (hold) / perfect block (tap in time)", _ => _blockPressed = true, Binding.Of(Key.G));
         c.AddKeyAction("dodge", "Direct Control: dodge", _ => _dodgeAsked = true, Binding.Of(Key.Z));
-        c.AddSystem("guard", _ => new GuardSystem(), SystemAnchor.End);
-        c.AddFrame(OnFrame);
-        c.Log("loaded: V = on/off, X = third/first person, move keys = walk, G = hold to block, Z = dodge");
+        c.AddSystem("guard", _ => _guard = new GuardSystem(Console.WriteLine), SystemAnchor.End);
+        c.AddCombatMove((world, id, tick) => _guard?.AirMove(world, id, tick));
+        c.AddFrame(Frame);
+        c.Log("0.3.0 loaded: V on/off, X view, move keys walk, U attack, G block / perfect block, Z dodge");
     }
 
-    void OnFrame(ModFrame f)
+    // ------------------------------------------------------------------ the frame
+
+    void Frame(ModFrame f)
     {
         if (_broken) return;
         var session = SessionOf(f);
@@ -106,113 +135,78 @@ public sealed class DirectControlMod : IMod
         if (_viewAsked)
         {
             _viewAsked = false;
-            if (_on)
-            {
-                _firstPerson = !_firstPerson;
-                Notice(f, _firstPerson ? "first person" : "third person");
-            }
+            if (_on) { _firstPerson = !_firstPerson; Notice(f, _firstPerson ? "first person" : "third person"); }
         }
-        if (!_on) return;
+        if (!_on) { _attackAsked = _dodgeAsked = _blockPressed = false; return; }
 
-        // the character on the HUD; another one picked = control that one instead
-        if (f.Shown is not { } shown) { TurnOff(f, rig, "off (no character selected)"); return; }
-        if (shown != _controlled) { StopMoving(f); _controlled = shown; _aimSet = false; _followSet = false; }
+        // only a character of the player's, picked by the player: inspecting someone else changes nothing
+        if (PickControlled(f) is not { } who) { TurnOff(f, rig, "off (select one of your characters)"); return; }
+        if (who != _controlled)
+        {
+            StopMoving(f, send: true);
+            ReleaseManual(f);
+            SetBlockStance(f, false);
+            _controlled = who;
+            _aimSet = _followSet = false;
+            _c.Log("controlling " + Name(f, who));
+        }
 
-        var now = Find(f.Snapshot, shown);
+        var now = Find(f.Snapshot, who);
         if (now is null) return;
-        var before = Find(f.PreviousSnapshot, shown);
+        var before = Find(f.PreviousSnapshot, who);
         var pos = before is null ? now.Position : Vector3.Lerp(before.Position, now.Position, Math.Clamp(f.Alpha, 0, 1));
 
-        double t = _clock.Elapsed.TotalSeconds;
-        float dt = (float)Math.Clamp(t - _lastFrame, 0, 0.1);
-        _lastFrame = t;
-        // smoothing time constant: 0 = none, 5 = 0.15 s, 10 = 0.3 s
-        float tau = _s.Smoothing * 0.03f;
-        float k = tau <= 0 ? 1 : 1 - MathF.Exp(-dt / tau);
+        Camera(f, session, rig, now, pos);
 
-        // the view: the player turns it (rotate keys / drag turn the free camera); we keep our own goal from those turns
-        // and ease the drawn view toward it, so turning stays smooth even though the camera is placed every frame
-        if (!_aimSet)
+        // down, knocked out, carried: hands off, so it gets up as the game has it
+        if (now.Down)
         {
-            _yaw = _yawGoal = Wrap(now.Yaw + MathF.PI);   // behind the character, looking the way it faces
-            _pitch = _pitchGoal = 0.22f;
-            _follow = pos;
-            _followSet = true;
-            _aimSet = true;
+            StopMoving(f, send: false);
+            return;
         }
-        else if (rig.IsFree)
-        {
-            // what the camera turned since we last placed it = the player's turn input this frame
-            _yawGoal = Wrap(_yawGoal + Wrap(rig.Free.Yaw - _yaw));
-            _pitchGoal = Math.Clamp(_pitchGoal + (rig.Free.Pitch - _pitch), -1.2f, 1.45f);
-        }
-        Zoom(rig);
-        _yaw = Wrap(_yaw + Wrap(_yawGoal - _yaw) * k);
-        _pitch += (_pitchGoal - _pitch) * k;
-        if (!_followSet) { _follow = pos; _followSet = true; }
-        _follow = Vector3.Lerp(_follow, pos, k);
-        PlaceCamera(rig, _follow);
 
-        Defend(f, shown);
-        if (!f.Paused) Steer(f, session, shown, now.Position);
+        Defend(f, who);
+        Attack(f, who, now);
+        Follow(f, who);
+        if (!f.Paused) Steer(f, session, who, now.Position);
+        if (_guard?.TakePerfect(who) == true) Notice(f, "PERFECT block");
     }
 
-    /// <summary>
-    /// Stage 2: tell the world the controlled character defends by hand (no automatic blocks or dodges), whether the block key is held, and
-    /// when the dodge key was pressed. The world decides each blow in <see cref="GuardSystem"/>.
-    /// </summary>
-    void Defend(ModFrame f, CharacterId who)
+    CharacterId? PickControlled(ModFrame f)
     {
-        if (!_manualSent || _manualFor != who)
-        {
-            ReleaseManual(f);
-            Send(f, who, GuardCommand.Manual, true);
-            _manualFor = who;
-            _manualSent = true;
-            _holdSent = false;
-        }
-        bool held = _blockKey?.Held ?? false;
-        if (held != _holdSent)
-        {
-            Send(f, who, GuardCommand.Hold, held);
-            _holdSent = held;
-        }
-        if (_dodgeAsked)
-        {
-            _dodgeAsked = false;
-            Send(f, who, GuardCommand.Dodge, true, _s.DodgeWindow);
-        }
+        var selected = f.Selected;
+        bool Mine(CharacterId id) => Find(f.Snapshot, id) is { IsPlayer: true };
+        if (f.Shown is { } shown && Contains(selected, shown) && Mine(shown)) return shown;
+        if (_on && Contains(selected, _controlled) && Mine(_controlled)) return _controlled;
+        foreach (var id in selected)
+            if (Mine(id)) return id;
+        return null;
     }
 
-    void ReleaseManual(ModFrame f)
+    static bool Contains(IReadOnlyList<CharacterId> list, CharacterId id)
     {
-        _dodgeAsked = false;
-        if (!_manualSent) return;
-        Send(f, _manualFor, GuardCommand.Manual, false);
-        _manualSent = false;
-        _holdSent = false;
+        foreach (var x in list)
+            if (x == id) return true;
+        return false;
     }
-
-    void Send(ModFrame f, CharacterId who, int kind, bool flag, float seconds = 0) =>
-        _c.Enqueue(new GuardCommand(who, kind, flag, seconds) { Tick = f.Tick });
 
     void TurnOn(ModFrame f, CameraRig rig)
     {
-        if (f.Shown is not { } shown) { Notice(f, "select a character first", true); return; }
-        _controlled = shown;
-        _aimSet = false;
-        _followSet = false;
+        if (PickControlled(f) is not { } who) { Notice(f, "select one of your characters first", true); return; }
+        _controlled = who;
+        _aimSet = _followSet = false;
         _lastFrame = _clock.Elapsed.TotalSeconds;
         _on = true;
-        if (!rig.IsFree) rig.TakeOver(rig.Current, false);
         Notice(f, "ON (" + (_firstPerson ? "first" : "third") + " person)");
-        _c.Log("on");
+        _c.Log("on: " + Name(f, who));
     }
 
     void TurnOff(ModFrame f, CameraRig rig, string why)
     {
-        StopMoving(f);
+        StopMoving(f, send: true);
         ReleaseManual(f);
+        SetBlockStance(f, false);
+        StopFollowers(f);
         _on = false;
         // back to the strategy camera, its pivot where the view meets the ground
         if (rig.IsFree) rig.TakeOver(rig.Current, true);
@@ -220,13 +214,87 @@ public sealed class DirectControlMod : IMod
         _c.Log(why);
     }
 
-    /// <summary>
-    /// Pinch / wheel: the free camera turns wheel notches into its fly speed steps; we take those steps as zoom and reset them.
-    /// Zooming in past the nearest distance goes to first person, zooming out of first person comes back.
-    /// </summary>
-    void Zoom(CameraRig rig)
+    // ------------------------------------------------------------------ camera
+
+    void Camera(ModFrame f, ClientSession session, CameraRig rig, CharacterSnapshot now, Vector3 pos)
     {
+        double t = _clock.Elapsed.TotalSeconds;
+        float dt = (float)Math.Clamp(t - _lastFrame, 0, 0.1);
+        _lastFrame = t;
+        float tau = _s.Smoothing * 0.03f;   // 0 = none, 5 = 0.15 s, 10 = 0.3 s
+        float k = tau <= 0 ? 1 : 1 - MathF.Exp(-dt / tau);
         if (_distSetting != _s.Distance) { _distSetting = _s.Distance; _dist = _s.Distance; }
+
+        if (!_aimSet)
+        {
+            _yaw = _yawGoal = Wrap(now.Yaw + MathF.PI);   // behind the character, looking the way it faces
+            _pitch = _pitchGoal = _s.Angle * MathF.PI / 180;
+            _placedDist = _dist;
+            _aimSet = true;
+        }
+        else
+        {
+            // what the player turned / zoomed since we last placed the camera (its own rotate keys, Ctrl + stick, pinch, wheel)
+            float camYaw = rig.IsFree ? rig.Free.Yaw : rig.Strategy.Yaw;
+            float camPitch = rig.IsFree ? rig.Free.Pitch : rig.Strategy.Pitch;
+            _yawGoal = Wrap(_yawGoal + Wrap(camYaw - _yaw));
+            _pitchGoal = Math.Clamp(_pitchGoal + (camPitch - _pitch), -0.2f, 1.2f);
+            if (!rig.IsFree && !_firstPerson && _placedDist > 0)
+                _dist = Math.Clamp(_dist * (rig.Strategy.Distance / _placedDist), KenshiCameraMin, 120);
+        }
+        Zoom(f, session, rig);
+
+        _yaw = Wrap(_yaw + Wrap(_yawGoal - _yaw) * k);
+        _pitch += (_pitchGoal - _pitch) * k;
+        if (!_followSet) { _follow = pos; _followSet = true; }
+        _follow = Vector3.Lerp(_follow, pos, k);
+
+        if (_firstPerson) PlaceFirstPerson(rig, _follow);
+        else PlaceThirdPerson(rig, _follow);
+    }
+
+    const float KenshiCameraMin = 10;   // KenshiCamera.MinDistance: the strategy camera's nearest
+
+    /// <summary>
+    /// Third person: the game's own strategy camera, its pivot on the character, low behind it. Clicks, long presses, the context menu and
+    /// outlines all work as usual (the free camera turns them off).
+    /// </summary>
+    void PlaceThirdPerson(CameraRig rig, Vector3 pos)
+    {
+        rig.Place(new Vector2(pos.X, pos.Z), _yaw, _pitch, _dist, pos.Y + CharacterHeight);
+        _placedDist = _dist;
+        // the host set this frame's camera before mods ran: hand it ours now, or it is drawn a frame late and the view shakes
+        ApplyNow(rig.Current);
+    }
+
+    /// <summary>First person: the free camera at the eyes (the game's free camera takes no clicks; zoom out or X for third person).</summary>
+    void PlaceFirstPerson(CameraRig rig, Vector3 pos)
+    {
+        var back = new Vector3(MathF.Cos(_pitch) * MathF.Sin(_yaw), MathF.Sin(_pitch), MathF.Cos(_pitch) * MathF.Cos(_yaw));
+        var forward = -back;
+        var flat = new Vector3(forward.X, 0, forward.Z);
+        if (flat.LengthSquared() > 1e-6f) flat = Vector3.Normalize(flat);
+        var eye = pos + new Vector3(0, _s.EyeHeight, 0) + flat * 1.5f;
+        float ground = rig.EyeGroundAt(eye.X, eye.Z, eye.Y) + 2.5f;
+        if (eye.Y < ground) eye.Y = ground;
+        var state = new CameraState(eye, forward, Vector3.UnitY, eye + forward * 20, _yaw, _pitch, 20, true);
+        rig.TakeOver(state, false);
+        ApplyNow(rig.Current);
+    }
+
+    /// <summary>
+    /// Third person: zooming in at the nearest distance goes to first person. First person: the free camera turns wheel notches into fly speed
+    /// steps; zooming out takes them back to third person.
+    /// </summary>
+    void Zoom(ModFrame f, ClientSession session, CameraRig rig)
+    {
+        if (!_firstPerson)
+        {
+            if (f.Tick == _wheelTick) return;   // the wheel is the tick's: read once a tick
+            _wheelTick = f.Tick;
+            if (session.Input.Wheel > 0 && _dist <= KenshiCameraMin + 0.5f) { _firstPerson = true; Notice(f, "first person"); }
+            return;
+        }
         if (!rig.IsFree) return;
         try
         {
@@ -235,49 +303,14 @@ public sealed class DirectControlMod : IMod
             _speedShownField ??= typeof(FreeCamera).GetField("_speedShownLeft", priv);
             if (_speedStepField?.GetValue(rig.Free) is not int notches || notches == 0) return;
             _speedStepField.SetValue(rig.Free, 0);
-            _speedShownField?.SetValue(rig.Free, 0f);   // no "speed" readout: it's a zoom here
-            if (_firstPerson)
-            {
-                if (notches < 0) { _firstPerson = false; _dist = 12; }
-                return;
-            }
-            const float near = 12, far = 120;
-            if (notches > 0 && _dist <= near + 0.01f) { _firstPerson = true; return; }
-            _dist = Math.Clamp(_dist * MathF.Pow(0.85f, notches), near, far);
+            _speedShownField?.SetValue(rig.Free, 0f);
+            if (notches < 0) { _firstPerson = false; _dist = KenshiCameraMin + 2; Notice(f, "third person"); }
         }
         catch (Exception e)
         {
             _c.Log("zoom unavailable: " + e.Message);
             _speedStepField = null;
         }
-    }
-
-    void PlaceCamera(CameraRig rig, Vector3 pos)
-    {
-        // CameraState conventions: yaw 0 looks along -Z; the eye is Target + (cos p sin y, sin p, cos p cos y) * Distance
-        var back = new Vector3(MathF.Cos(_pitch) * MathF.Sin(_yaw), MathF.Sin(_pitch), MathF.Cos(_pitch) * MathF.Cos(_yaw));
-        var forward = -back;
-        Vector3 eye;
-        float dist;
-        if (_firstPerson)
-        {
-            var flat = new Vector3(forward.X, 0, forward.Z);
-            if (flat.LengthSquared() > 1e-6f) flat = Vector3.Normalize(flat);
-            eye = pos + new Vector3(0, _s.EyeHeight, 0) + flat * 1.5f;
-            dist = 20;
-        }
-        else
-        {
-            dist = _dist > 0 ? _dist : _s.Distance;
-            eye = pos + new Vector3(0, _s.LookHeight, 0) + back * dist;
-        }
-        // keep the eye clear of the ground (and floors / map features under it), so the free camera's own guard never pushes it back and forth
-        float ground = rig.EyeGroundAt(eye.X, eye.Z, eye.Y) + 2.5f;
-        if (eye.Y < ground) eye.Y = ground;
-        var state = new CameraState(eye, forward, Vector3.UnitY, eye + forward * dist, _yaw, _pitch, dist, true);
-        rig.TakeOver(state, false);
-        // the host set this frame's camera before mods ran: hand it ours now, or it is drawn a frame late and the view shakes
-        ApplyNow(rig.Current);
     }
 
     void ApplyNow(CameraState state)
@@ -299,14 +332,15 @@ public sealed class DirectControlMod : IMod
         }
     }
 
+    // ------------------------------------------------------------------ movement
+
     void Steer(ModFrame f, ClientSession session, CharacterId id, Vector3 at)
     {
         int ahead = (Held(f, session, InputAction.MoveForward) ? 1 : 0) - (Held(f, session, InputAction.MoveBack) ? 1 : 0);
         int side = (Held(f, session, InputAction.MoveRight) ? 1 : 0) - (Held(f, session, InputAction.MoveLeft) ? 1 : 0);
-        if (ahead == 0 && side == 0) { StopMoving(f); return; }
+        if (ahead == 0 && side == 0) { StopMoving(f, send: true); return; }
 
-        // the camera's forward and right on the ground
-        var fwd = new Vector2(-MathF.Sin(_yaw), -MathF.Cos(_yaw));
+        var fwd = new Vector2(-MathF.Sin(_yaw), -MathF.Cos(_yaw));   // the camera's forward and right on the ground
         var right = new Vector2(-fwd.Y, fwd.X);
         var dir = Vector2.Normalize(fwd * ahead + right * side);
 
@@ -321,12 +355,171 @@ public sealed class DirectControlMod : IMod
         _moving = true;
     }
 
-    void StopMoving(ModFrame f)
+    void StopMoving(ModFrame f, bool send)
     {
         if (!_moving) return;
         _moving = false;
-        _c.Enqueue(new StopCommand(new List<CharacterId> { _controlled }) { Tick = f.Tick });
+        if (send) _c.Enqueue(new StopCommand(new List<CharacterId> { _controlled }) { Tick = f.Tick });
     }
+
+    // ------------------------------------------------------------------ squad
+
+    /// <summary>The player's other selected characters follow the controlled one (the game's Follow order), given again when the group changes.</summary>
+    void Follow(ModFrame f, CharacterId who)
+    {
+        if (!_s.SquadFollows) { StopFollowers(f); return; }
+        var group = new List<CharacterId>();
+        foreach (var id in f.Selected)
+            if (id != who && Find(f.Snapshot, id) is { IsPlayer: true, Down: false }) group.Add(id);
+        if (SameIds(group, _followers)) return;
+        var dropped = new List<CharacterId>();
+        foreach (var id in _followers)
+            if (!Contains(group, id)) dropped.Add(id);
+        if (dropped.Count > 0) _c.Enqueue(new StopCommand(dropped) { Tick = f.Tick });
+        if (group.Count > 0) _c.Enqueue(new FollowOrder(group, who) { Tick = f.Tick });
+        _followers = group;
+        if (group.Count > 0) _c.Log($"squad follows: {group.Count}");
+    }
+
+    void StopFollowers(ModFrame f)
+    {
+        if (_followers.Count == 0) return;
+        _c.Enqueue(new StopCommand(_followers) { Tick = f.Tick });
+        _followers = new List<CharacterId>();
+    }
+
+    static bool SameIds(List<CharacterId> a, List<CharacterId> b)
+    {
+        if (a.Count != b.Count) return false;
+        foreach (var x in a)
+            if (!b.Contains(x)) return false;
+        return true;
+    }
+
+    // ------------------------------------------------------------------ attack
+
+    /// <summary>
+    /// The attack key (or a right click on an enemy): an attack order on the target and a short window with the Block stance off, so the
+    /// character starts one swing; the rest of the time the Block stance keeps it from swinging by itself. With no target, a swing at the air
+    /// (animation only).
+    /// </summary>
+    void Attack(ModFrame f, CharacterId who, CharacterSnapshot me)
+    {
+        double t = _clock.Elapsed.TotalSeconds;
+        CharacterId? target = null;
+        bool asked = false;
+
+        bool right = f.Held(MouseButton.Right);
+        if (right && !_rightHeld && f.Hovered is { } hovered && Enemy(f, hovered)) { target = hovered; asked = true; }
+        _rightHeld = right;
+
+        if (_attackAsked)
+        {
+            _attackAsked = false;
+            asked = true;
+            target ??= PickTarget(f, me);
+            if (target is null)
+            {
+                if (_s.AirSwing) _c.Enqueue(new GuardCommand(who, GuardCommand.AirSwing, true, 0) { Tick = f.Tick });
+                Notice(f, _s.AirSwing ? "swing" : "no enemy in front");
+                _c.Log("attack: no target in front");
+            }
+        }
+
+        if (asked && target is { } aim)
+        {
+            _c.Enqueue(new AttackOrder(new List<CharacterId> { who }, aim) { Tick = f.Tick });
+            _swingUntil = t + _s.SwingWindow;
+            SetBlockStance(f, false);
+            Notice(f, "attack > " + Name(f, aim));
+            _c.Log("attack: " + Name(f, aim));
+        }
+
+        // outside a swing window the Block stance holds its swings back
+        if (t >= _swingUntil) SetBlockStance(f, true);
+    }
+
+    CharacterId? PickTarget(ModFrame f, CharacterSnapshot me)
+    {
+        var fwd = new Vector2(-MathF.Sin(_yaw), -MathF.Cos(_yaw));
+        var at = new Vector2(me.Position.X, me.Position.Z);
+        CharacterId? best = null;
+        float bestScore = float.MaxValue;
+        foreach (var c in f.Snapshot.Characters)
+        {
+            if (c.Id == me.Id || c.IsPlayer || c.Down || !Enemy(f, c)) continue;
+            var d = new Vector2(c.Position.X, c.Position.Z) - at;
+            float dist = d.Length();
+            if (dist > _s.TargetRange) continue;
+            float facing = dist < 1e-3f ? 1 : Vector2.Dot(d / dist, fwd);
+            if (dist > 12 && facing < 0.35f) continue;   // in front of the camera (about 70 degrees), unless right next to us
+            float score = dist * (2 - facing);
+            if (score < bestScore) { bestScore = score; best = c.Id; }
+        }
+        return best;
+    }
+
+    bool Enemy(ModFrame f, CharacterId id) => Find(f.Snapshot, id) is { } c && Enemy(f, c);
+
+    bool Enemy(ModFrame f, CharacterSnapshot c) => !c.IsPlayer && !c.Down && (_s.AttackAnyone || c.HostileToPlayer || c.FightsPlayer);
+
+    /// <summary>The game's Block stance (the HUD's BLOCK order) on the controlled character: it defends but starts no attack.</summary>
+    void SetBlockStance(ModFrame f, bool on)
+    {
+        if (on == _blockStance) return;
+        _blockStance = on;
+        _c.Enqueue(new OrdersCommand(new List<CharacterId> { _controlled }, CharacterOrders.Block, on) { Tick = f.Tick });
+    }
+
+    // ------------------------------------------------------------------ defence
+
+    /// <summary>
+    /// Tells the world the controlled character's defence: on (Assist or Hard), whether block is held, a block tap (perfect block window) and a
+    /// dodge press. <see cref="GuardSystem"/> decides each blow.
+    /// </summary>
+    void Defend(ModFrame f, CharacterId who)
+    {
+        if (!_manualSent || _manualFor != who)
+        {
+            ReleaseManual(f);
+            Send(f, who, GuardCommand.Manual, true, _s.HardDefence ? 1 : 0);
+            _manualFor = who;
+            _manualSent = true;
+            _holdSent = false;
+        }
+        bool held = _blockKey?.Held ?? false;
+        if (held != _holdSent)
+        {
+            Send(f, who, GuardCommand.Hold, held);
+            _holdSent = held;
+        }
+        if (_blockPressed)
+        {
+            _blockPressed = false;
+            Send(f, who, GuardCommand.Perfect, true, _s.PerfectWindow);
+            Notice(f, "block");
+        }
+        if (_dodgeAsked)
+        {
+            _dodgeAsked = false;
+            Send(f, who, GuardCommand.Dodge, true, _s.DodgeWindow);
+            Notice(f, "dodge");
+        }
+    }
+
+    void ReleaseManual(ModFrame f)
+    {
+        _dodgeAsked = _blockPressed = false;
+        if (!_manualSent) return;
+        Send(f, _manualFor, GuardCommand.Manual, false);
+        _manualSent = false;
+        _holdSent = false;
+    }
+
+    void Send(ModFrame f, CharacterId who, int kind, bool flag, float seconds = 0) =>
+        _c.Enqueue(new GuardCommand(who, kind, flag, seconds) { Tick = f.Tick });
+
+    // ------------------------------------------------------------------ helpers
 
     static bool Held(ModFrame f, ClientSession session, InputAction action)
     {
@@ -342,6 +535,8 @@ public sealed class DirectControlMod : IMod
             if (c.Id == id) return c;
         return null;
     }
+
+    static string Name(ModFrame f, CharacterId id) => Find(f.Snapshot, id) is { Name: { Length: > 0 } n } ? n : id.ToString();
 
     void Notice(ModFrame f, string text, bool error = false)
     {
@@ -387,86 +582,165 @@ public sealed class DirectControlMod : IMod
     }
 }
 
-
 /// <summary>
-/// The controlled character's defence by hand: <see cref="Manual"/> on/off, block key <see cref="Hold"/> held/released, <see cref="Dodge"/> pressed
-/// (a window of <see cref="Seconds"/> game seconds). Queued by the frame, handled by <see cref="GuardSystem"/> at the next tick.
+/// The controlled character's defence and air swings: <see cref="Manual"/> on/off (Seconds 1 = Hard), block <see cref="Hold"/> held/released,
+/// a block tap (<see cref="Perfect"/>, a window of Seconds), <see cref="Dodge"/> pressed (a window of Seconds), an <see cref="AirSwing"/>. Queued
+/// by the frame, handled by <see cref="GuardSystem"/> at the next tick.
 /// </summary>
 public sealed record GuardCommand(CharacterId Who, int Kind, bool Flag, float Seconds) : SimCommand
 {
-    public const int Manual = 0, Hold = 1, Dodge = 2;
+    public const int Manual = 0, Hold = 1, Dodge = 2, Perfect = 3, AirSwing = 4;
 }
 
 /// <summary>
-/// Decides the controlled character's defence against each blow (MeitouClient's defence filter): with Direct Control on it never blocks or dodges
-/// on its own; holding the block key lets the game's own block roll stand (weapon, skill and animation as usual); a blow within the dodge window
-/// is dodged with a dodge technique of its weapon's moves. Everyone else defends as the game decides.
+/// Decides the controlled character's defence against each blow (MeitouClient's defence filter). Assist: the game's own defence, a perfect
+/// block within the tap window, a dodge within the dodge window. Hard: no defence at all unless block is held (the game's block roll), plus
+/// the perfect block and the dodge. Everyone else defends as the game decides. Also plays air swings (animation only).
 /// </summary>
 sealed class GuardSystem : ITickSystem, ICombatDefenceFilter
 {
     sealed class Guard
     {
-        public bool Holding;
-        public long DodgeUntil = -1;
+        public bool Hard, Holding;
+        public long DodgeUntil = -1, PerfectUntil = -1;
     }
 
-    // written only in Inputs (the serial input phase), read in the combat act phase: never at the same time
+    readonly record struct Swing(long Start, long End, int Technique);
+
+    readonly Action<string> _log;
+    // written only in Inputs (the serial input phase), read in the combat act phase and the animation step: never at the same time
     readonly Dictionary<CharacterId, Guard> _guards = new();
+    readonly Dictionary<CharacterId, Swing> _swings = new();
+    // what each guarded fighter's weapon moves are, from its own asks (each defender asks on one thread)
+    readonly ConcurrentDictionary<CharacterId, int> _lastPick = new();
+    // perfect blocks the frame shows (host thread reads)
+    readonly ConcurrentQueue<CharacterId> _perfects = new();
     IReadOnlyList<CombatTechnique>? _techniques;
+    int _asks;
+
+    public GuardSystem(Action<string> log) => _log = log;
+
+    void Log(string s) => _log("mod       direct-control-meitou: " + s);
 
     public void Inputs(World world, IReadOnlyList<SimCommand> commands)
     {
-        _techniques ??= FindTechniques(world);
+        if (_techniques is null)
+        {
+            foreach (var system in world.Systems)
+                if (system is CombatSystem combat) { _techniques = combat.Techniques; break; }
+            Log(_techniques is null ? "guard: no combat system found" : $"guard: ready, {_techniques.Count} techniques");
+        }
         foreach (var command in commands)
         {
             if (command is not GuardCommand g) continue;
+            long Window(float seconds) => world.Tick + (long)MathF.Ceiling(seconds / Math.Max(world.TickSeconds, 1e-4f));
             switch (g.Kind)
             {
                 case GuardCommand.Manual:
-                    if (g.Flag) _guards[g.Who] = new Guard();
+                    if (g.Flag) _guards[g.Who] = new Guard { Hard = g.Seconds >= 1 };
                     else _guards.Remove(g.Who);
+                    Log($"guard: {(g.Flag ? (g.Seconds >= 1 ? "hard" : "assist") : "off")} for {g.Who}");
                     break;
                 case GuardCommand.Hold:
                     if (_guards.TryGetValue(g.Who, out var held)) held.Holding = g.Flag;
                     break;
+                case GuardCommand.Perfect:
+                    if (_guards.TryGetValue(g.Who, out var perfect)) perfect.PerfectUntil = Window(g.Seconds);
+                    break;
                 case GuardCommand.Dodge:
-                    if (_guards.TryGetValue(g.Who, out var dodging))
-                        dodging.DodgeUntil = world.Tick + (long)MathF.Ceiling(g.Seconds / Math.Max(world.TickSeconds, 1e-4f));
+                    if (_guards.TryGetValue(g.Who, out var dodging)) dodging.DodgeUntil = Window(g.Seconds);
+                    break;
+                case GuardCommand.AirSwing:
+                    int tech = AirTechnique(g.Who);
+                    if (tech >= 0)
+                    {
+                        var t = _techniques![tech];
+                        float seconds = Math.Clamp(t.NumFrames / 30f / Math.Max(t.AnimSpeedMult, 0.1f), 0.4f, 1.6f);
+                        _swings[g.Who] = new Swing(world.Tick, Window(seconds), tech);
+                    }
+                    else Log("air swing: no swing technique known for this weapon yet");
                     break;
             }
         }
+        // drop finished swings
+        if (_swings.Count > 0)
+        {
+            List<CharacterId>? done = null;
+            foreach (var (id, s) in _swings)
+                if (world.Tick > s.End) (done ??= new()).Add(id);
+            if (done is not null) foreach (var id in done) _swings.Remove(id);
+        }
     }
 
-    static IReadOnlyList<CombatTechnique>? FindTechniques(World world)
+    public bool TakePerfect(CharacterId who)
     {
-        foreach (var system in world.Systems)
-            if (system is CombatSystem combat) return combat.Techniques;
-        return null;
+        bool any = false;
+        while (_perfects.TryDequeue(out var id)) any |= id == who;
+        return any;
     }
 
     public int Defence(World world, in DefenceChoiceAsk ask)
     {
         if (!_guards.TryGetValue(ask.Defender, out var guard)) return ask.Technique;
+        if (ask.Technique >= 0) _lastPick[ask.Defender] = ask.Technique;
+        if (System.Threading.Interlocked.Increment(ref _asks) <= 5)
+            Log($"defence ask: game pick {ask.Technique}, block {ask.BlockChance:0}%, perfect {guard.PerfectUntil >= ask.Tick}, dodge {guard.DodgeUntil >= ask.Tick}, holding {guard.Holding}");
         if (ask.Stumbling) return ask.Technique;   // breaking out of a stumble stays the game's
+
         if (guard.DodgeUntil >= ask.Tick)
         {
-            int dodge = DodgeFor(ask.Technique);
+            int dodge = DodgeFor(ask.Defender, ask.Technique);
             if (dodge >= 0) return dodge;
         }
-        return guard.Holding ? ask.Technique : -1;
+        if (guard.PerfectUntil >= ask.Tick && ask.BlockChance > 0)
+        {
+            int block = FacingBlock(ask.Defender, ask.Technique, ask.Direction);
+            if (block >= 0) { _perfects.Enqueue(ask.Defender); return block; }
+        }
+        if (!guard.Hard) return ask.Technique;          // Assist: the game's own defence
+        return guard.Holding ? ask.Technique : -1;      // Hard: the game's block roll only while held
     }
 
-    /// <summary>A dodge technique of the same moves as the game's pick (its weapon kinds or creature), the most likely one; -1 for none.</summary>
-    int DodgeFor(int gamePick)
+    /// <summary>The technique that shows the fighter's weapon moves: the game's pick now, else the last one it picked for this fighter.</summary>
+    CombatTechnique? Like(CharacterId who, int gamePick)
+    {
+        var all = _techniques;
+        if (all is null) return null;
+        if (gamePick < 0 && _lastPick.TryGetValue(who, out int last)) gamePick = last;
+        return gamePick >= 0 && gamePick < all.Count ? all[gamePick] : null;
+    }
+
+    bool SameMoves(CombatTechnique t, CombatTechnique? like) => like is null
+        ? t.Animal < 9 && (t.Kinds & WeaponKinds.Unarmed) != 0
+        : like.Animal >= 9 ? t.Animal == like.Animal : t.Animal < 9 && (t.Kinds & like.Kinds) != 0;
+
+    /// <summary>A block of the weapon's moves facing the blow's side, the most likely one; -1 for none.</summary>
+    int FacingBlock(CharacterId who, int gamePick, int direction)
+    {
+        var like = Like(who, gamePick);
+        if (like is null || _techniques is null) return -1;
+        return Best(_techniques, t => t.IsBlock && !t.IsDodge && t.AttackDirection1 == direction && SameMoves(t, like), like.IsProne);
+    }
+
+    /// <summary>A dodge of the same moves as the game's pick, the most likely one; -1 for none.</summary>
+    int DodgeFor(CharacterId who, int gamePick)
     {
         var all = _techniques;
         if (all is null) return -1;
-        CombatTechnique? like = gamePick >= 0 && gamePick < all.Count ? all[gamePick] : null;
-        int best = Best(all, t => like is null ? (t.Kinds & WeaponKinds.Unarmed) != 0 && t.Animal < 9
-            : like.Animal >= 9 ? t.Animal == like.Animal : t.Animal < 9 && (t.Kinds & like.Kinds) != 0, like?.IsProne ?? false);
+        var like = Like(who, gamePick);
+        int best = Best(all, t => t.IsDodge && !t.IsStumbleDodge && SameMoves(t, like), like?.IsProne ?? false);
         if (best < 0 && like is not null && like.Animal < 9)
-            best = Best(all, t => t.Animal < 9 && (t.Kinds & WeaponKinds.Unarmed) != 0, like.IsProne);
+            best = Best(all, t => t.IsDodge && !t.IsStumbleDodge && t.Animal < 9 && (t.Kinds & WeaponKinds.Unarmed) != 0, like.IsProne);
         return best;
+    }
+
+    /// <summary>An attack of the weapon's moves for an air swing (the most likely standing one); -1 for none.</summary>
+    int AirTechnique(CharacterId who)
+    {
+        var all = _techniques;
+        if (all is null) return -1;
+        var like = Like(who, -1);
+        return Best(all, t => !t.IsBlock && !t.IsDodge && !t.IsStumbleDodge && SameMoves(t, like), false);
     }
 
     static int Best(IReadOnlyList<CombatTechnique> all, Func<CombatTechnique, bool> fits, bool prone)
@@ -476,9 +750,18 @@ sealed class GuardSystem : ITickSystem, ICombatDefenceFilter
         for (int i = 0; i < all.Count; i++)
         {
             var t = all[i];
-            if (!t.IsDodge || t.IsStumbleDodge || t.Disabled || t.IsProne != prone || !fits(t)) continue;
+            if (t.Disabled || t.IsProne != prone || !fits(t)) continue;
             if (t.Chance > chance) { chance = t.Chance; best = i; }
         }
         return best;
+    }
+
+    /// <summary>The air swing a character plays now (animation only), or null.</summary>
+    public CombatMove? AirMove(World world, CharacterId id, long tick)
+    {
+        if (_swings.Count == 0 || !_swings.TryGetValue(id, out var s) || _techniques is null) return null;
+        if (tick < s.Start || tick > s.End) return null;
+        float progress = s.End > s.Start ? (tick - s.Start) / (float)(s.End - s.Start) : 1;
+        return new CombatMove(_techniques[s.Technique], Math.Clamp(progress, 0, 1));
     }
 }
