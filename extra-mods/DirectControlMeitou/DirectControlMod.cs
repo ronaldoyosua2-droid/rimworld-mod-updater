@@ -31,6 +31,9 @@ public sealed class DcSettings
     [Setting("Move: orders per second", Min = 2, Max = 10, Step = 1)]
     public int OrdersPerSecond { get; set; } = 5;
 
+    [Setting("Camera smoothing", Hint = "0 = stuck to the character, higher = softer follow and turning", Min = 0, Max = 10, Step = 1)]
+    public int Smoothing { get; set; } = 5;
+
     [Setting("Show notices", Hint = "a line at the top when Direct Control turns on or off")]
     public bool Notices { get; set; } = true;
 }
@@ -46,7 +49,11 @@ public sealed class DirectControlMod : IMod
 
     bool _on, _firstPerson, _moving, _aimSet;
     CharacterId _controlled;
-    float _yaw, _pitch;
+    float _yaw, _pitch;            // the view drawn (smoothed)
+    float _yawGoal, _pitchGoal;    // where the player's turning wants it
+    Vector3 _follow;               // the smoothed point the camera follows
+    bool _followSet;
+    double _lastFrame;
     double _lastOrder;
     Vector2 _lastDir;
     bool _broken;
@@ -90,26 +97,41 @@ public sealed class DirectControlMod : IMod
 
         // the character on the HUD; another one picked = control that one instead
         if (f.Shown is not { } shown) { TurnOff(f, rig, "off (no character selected)"); return; }
-        if (shown != _controlled) { StopMoving(f); _controlled = shown; _aimSet = false; }
+        if (shown != _controlled) { StopMoving(f); _controlled = shown; _aimSet = false; _followSet = false; }
 
         var now = Find(f.Snapshot, shown);
         if (now is null) return;
         var before = Find(f.PreviousSnapshot, shown);
         var pos = before is null ? now.Position : Vector3.Lerp(before.Position, now.Position, Math.Clamp(f.Alpha, 0, 1));
 
-        // the view: the player turns it (rotate keys / drag move the free camera's yaw and pitch); we only pin the eye to the character
+        double t = _clock.Elapsed.TotalSeconds;
+        float dt = (float)Math.Clamp(t - _lastFrame, 0, 0.1);
+        _lastFrame = t;
+        // smoothing time constant: 0 = none, 5 = 0.15 s, 10 = 0.3 s
+        float tau = _s.Smoothing * 0.03f;
+        float k = tau <= 0 ? 1 : 1 - MathF.Exp(-dt / tau);
+
+        // the view: the player turns it (rotate keys / drag turn the free camera); we keep our own goal from those turns
+        // and ease the drawn view toward it, so turning stays smooth even though the camera is placed every frame
         if (!_aimSet)
         {
-            _yaw = Wrap(now.Yaw + MathF.PI);   // behind the character, looking the way it faces
-            _pitch = 0.22f;
+            _yaw = _yawGoal = Wrap(now.Yaw + MathF.PI);   // behind the character, looking the way it faces
+            _pitch = _pitchGoal = 0.22f;
+            _follow = pos;
+            _followSet = true;
             _aimSet = true;
         }
         else if (rig.IsFree)
         {
-            _yaw = rig.Free.Yaw;
-            _pitch = rig.Free.Pitch;
+            // what the camera turned since we last placed it = the player's turn input this frame
+            _yawGoal = Wrap(_yawGoal + Wrap(rig.Free.Yaw - _yaw));
+            _pitchGoal = Math.Clamp(_pitchGoal + (rig.Free.Pitch - _pitch), -1.2f, 1.45f);
         }
-        PlaceCamera(rig, pos);
+        _yaw = Wrap(_yaw + Wrap(_yawGoal - _yaw) * k);
+        _pitch += (_pitchGoal - _pitch) * k;
+        if (!_followSet) { _follow = pos; _followSet = true; }
+        _follow = Vector3.Lerp(_follow, pos, k);
+        PlaceCamera(rig, _follow);
 
         if (!f.Paused) Steer(f, session, shown, now.Position);
     }
@@ -119,6 +141,8 @@ public sealed class DirectControlMod : IMod
         if (f.Shown is not { } shown) { Notice(f, "select a character first", true); return; }
         _controlled = shown;
         _aimSet = false;
+        _followSet = false;
+        _lastFrame = _clock.Elapsed.TotalSeconds;
         _on = true;
         if (!rig.IsFree) rig.TakeOver(rig.Current, false);
         Notice(f, "ON (" + (_firstPerson ? "first" : "third") + " person)");

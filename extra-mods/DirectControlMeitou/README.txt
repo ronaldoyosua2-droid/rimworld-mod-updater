@@ -1,4 +1,4 @@
-Direct Control (Meitou) 0.1.0 - stage 1: WASD + third / first person camera
+Direct Control (Meitou) 0.1.1 - stage 1: WASD + third / first person camera
 For KenshiDroid (MeitouClient 0.28.1). A new mod written on Meitou's code-mod API;
 the RE_Kenshi "Direct Control" plugin does not run on KenshiDroid.
 
@@ -10,4 +10,4 @@ Keys (rebind in Settings -> Controls):
   X           third person <-> first person
   W A S D     walk, relative to the camera (the game's camera move keys)
   Q / E       turn the camera (the game's rotate keys)
-Settings -> Mods -> Direct Control: camera distance, heights, move step.
+Settings -> Mods -> Direct Control: camera distance, heights, smoothing, move step.
