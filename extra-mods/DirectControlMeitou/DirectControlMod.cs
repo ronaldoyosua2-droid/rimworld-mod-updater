@@ -108,12 +108,12 @@ public sealed class DirectControlMod : IMod
         c.AddKeyAction("toggle", "Direct Control on/off", _ => _toggleAsked = true, Binding.Of(Key.V));
         c.AddKeyAction("view", "Direct Control: third / first person", _ => _viewAsked = true, Binding.Of(Key.X));
         c.AddKeyAction("attack", "Direct Control: attack", _ => _attackAsked = true, Binding.Of(Key.U));
-        _blockKey = c.AddKeyAction("block", "Direct Control: block (hold) / perfect block (tap in time)", _ => _blockPressed = true, Binding.Of(Key.G));
+        _blockKey = c.AddKeyAction("block", "Direct Control: block / perfect block", _ => _blockPressed = true, Binding.Of(Key.G));
         c.AddKeyAction("dodge", "Direct Control: dodge", _ => _dodgeAsked = true, Binding.Of(Key.Z));
         c.AddSystem("guard", _ => _guard = new GuardSystem(Console.WriteLine), SystemAnchor.End);
         c.AddCombatMove((world, id, tick) => _guard?.AirMove(world, id, tick));
         c.AddFrame(Frame);
-        c.Log("0.3.0 loaded: V on/off, X view, move keys walk, U attack, G block / perfect block, Z dodge");
+        c.Log("0.3.1 loaded: V on/off, X view, move keys walk, U attack, G block / perfect block, Z dodge");
     }
 
     // ------------------------------------------------------------------ the frame
