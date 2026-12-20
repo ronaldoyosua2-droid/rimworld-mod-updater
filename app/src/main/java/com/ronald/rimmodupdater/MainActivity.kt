@@ -2188,6 +2188,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** Samakan file catatan RimDroid/KenshiDroid (.rimdroid_workshop) dengan versi Workshop terbaru. */
+    private fun syncMarker(m: ModEntry, dir: DocumentFile) {
+        try {
+            if (dir.listFiles().none { it.isFile && it.name.equals(ModFiles.MARKER, true) }) return
+            val manifest = WorkshopApi.getDetails(listOf(m.workshopId))[m.workshopId]?.contentId
+                ?.takeIf { it.isNotBlank() && it != "0" } ?: return
+            ModFiles.updateMarker(this, dir, m.workshopId, manifest)
+            AppLog.i("Catatan ${ModFiles.MARKER} ${m.workshopId} diperbarui: manifest $manifest")
+        } catch (e: Exception) {
+            AppLog.w("Catatan ${ModFiles.MARKER} ${m.workshopId} gagal diperbarui: ${e.message}")
+        }
+    }
+
     private fun kenshiPickText() = tr(
         "Pilih folder instance KenshiDroid (KenshiDroid → instances → nama instance-mu) atau folder mods di dalamnya.\n\nMod dibaca dari folder mods (ID Workshop dari file .info) dan folder Workshop steamapps. Mod baru dipasang ke mods/<Nama Mod>, sama seperti KenshiDroid. Setelah itu buka KenshiDroid → Mods untuk mengaktifkannya.",
         "Pick your KenshiDroid instance folder (KenshiDroid → instances → your instance name) or the mods folder inside it.\n\nMods are read from the mods folder (Workshop IDs from the .info files) and from the steamapps Workshop folder. New mods are installed to mods/<Mod Name>, like KenshiDroid does. Then open KenshiDroid → Mods to enable them.")
@@ -3619,7 +3632,13 @@ class MainActivity : AppCompatActivity() {
                 } finally {
                     mfDir.deleteRecursively()
                 }
-                if (plan != null && plan.isEmpty) {
+                if (plan != null && plan.changed.isEmpty()) {
+                    // tidak ada file berubah: tidak perlu download, cukup hapus file usang (kalau ada)
+                    if (plan.obsolete.isNotEmpty()) {
+                        ModFiles.applyChanges(this@MainActivity, target!!, cacheDir, plan, copyLog(onProgress))
+                        AppLog.i("Update ${m.workshopId}: tidak ada file berubah, ${plan.obsolete.size} file usang dihapus")
+                    }
+                    syncMarker(m, target!!)
                     m.updateAvailable = false
                     m.installedVersion = m.remoteVersion
                     m.status = tr("Sudah terbaru ✓ (isi sama dengan Workshop)", "Already up to date ✓ (same contents as Workshop)")
@@ -3724,6 +3743,7 @@ class MainActivity : AppCompatActivity() {
                         if (!src.isDirectory) throw Exception(tr("Folder mod tidak ada di hasil download (${m.contentPrefix})", "Mod folder missing from the download (${m.contentPrefix})"))
                         ModFiles.replaceFolder(this@MainActivity, dir, src, copyLog(onProgress), copyCb)
                     }
+                    syncMarker(m, dir)
                 }
                 "zip" -> {
                     ModFiles.rewriteZip(this@MainActivity, Uri.parse(m.sourceUri), m.zipPrefix, work, copyLog(onProgress), copyFrac)

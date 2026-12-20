@@ -187,7 +187,8 @@ object ModFiles {
         onCopy: CopyProgress = { _, _, _, _ -> },
     ) {
         onProgress(tr("Menghapus file lama…", "Removing old files…"))
-        target.listFiles().forEach { it.delete() }
+        // file catatan RimDroid/KenshiDroid tetap dipertahankan
+        target.listFiles().filter { !it.name.equals(MARKER, true) }.forEach { it.delete() }
         copyFiles(ctx, target, filesUnder(src), onProgress, onCopy)
     }
 
@@ -407,6 +408,8 @@ object ModFiles {
                 val mime = c.getString(2)
                 if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                     if (name != ".DepotDownloader") listTree(ctx, treeUri, id, "$prefix$name/", out)
+                } else if (prefix.isEmpty() && name.equals(MARKER, true)) {
+                    // file catatan RimDroid/KenshiDroid bukan bagian mod: tidak dibandingkan, tidak dihapus
                 } else {
                     out["$prefix$name"] = DocumentsContract.buildDocumentUriUsingTree(treeUri, id) to c.getLong(3)
                 }
@@ -538,6 +541,17 @@ object ModFiles {
     }
 
     /** Bandingkan folder mod dengan daftar file resmi; semua file dicek ukuran + hash supaya akurat. */
+    /** File catatan RimDroid / KenshiDroid di folder mod (ID + manifest Workshop terpasang). */
+    const val MARKER = ".rimdroid_workshop"
+
+    /** Perbarui file catatan RimDroid/KenshiDroid (kalau ada) supaya launcher tahu mod sudah versi [manifest]. */
+    fun updateMarker(ctx: Context, dir: DocumentFile, workshopId: String, manifest: String) {
+        val f = dir.listFiles().firstOrNull { it.isFile && it.name.equals(MARKER, true) } ?: return
+        val text = "#ModSync Update: the Workshop version this mod was updated to\n" +
+            "id=$workshopId\nmanifest=$manifest\ninstalled=${System.currentTimeMillis()}\n"
+        ctx.contentResolver.openOutputStream(f.uri, "wt")?.use { it.write(text.toByteArray()) }
+    }
+
     fun planFolderUpdate(ctx: Context, dir: DocumentFile, remote: List<RemoteFile>, onProgress: (String) -> Unit): UpdatePlan {
         val local = mutableMapOf<String, Pair<Uri, Long>>()
         listTree(ctx, dir.uri, DocumentsContract.getDocumentId(dir.uri), "", local)
