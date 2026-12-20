@@ -16,7 +16,7 @@ namespace DirectControlMeitou;
 /// <summary>The mod's settings (Settings → Mods → Direct Control).</summary>
 public sealed class DcSettings
 {
-    [Setting("Third person: camera distance", Min = 12, Max = 120, Step = 1)]
+    [Setting("Third person: camera distance", Hint = "the starting distance; pinch / wheel zooms while playing", Min = 12, Max = 120, Step = 1)]
     public float Distance { get; set; } = 38;
 
     [Setting("Third person: look-at height", Hint = "18 = a character's height", Min = 4, Max = 40, Step = 1)]
@@ -32,7 +32,7 @@ public sealed class DcSettings
     public int OrdersPerSecond { get; set; } = 5;
 
     [Setting("Camera smoothing", Hint = "0 = stuck to the character, higher = softer follow and turning", Min = 0, Max = 10, Step = 1)]
-    public int Smoothing { get; set; } = 5;
+    public int Smoothing { get; set; } = 2;
 
     [Setting("Show notices", Hint = "a line at the top when Direct Control turns on or off")]
     public bool Notices { get; set; } = true;
@@ -54,12 +54,17 @@ public sealed class DirectControlMod : IMod
     Vector3 _follow;               // the smoothed point the camera follows
     bool _followSet;
     double _lastFrame;
+    float _dist = -1;              // the zoomed third person distance (kept while the game runs)
+    float _distSetting = -1;       // the setting it last started from
     double _lastOrder;
     Vector2 _lastDir;
     bool _broken;
 
     static FieldInfo? _hostField;
     static MemberInfo? _sessionMember;
+    static FieldInfo? _speedStepField, _speedShownField, _cameraSyncField;
+    static MethodInfo? _applyCamera;
+    object? _host;
 
     public void Initialize(ModContext c)
     {
@@ -127,6 +132,7 @@ public sealed class DirectControlMod : IMod
             _yawGoal = Wrap(_yawGoal + Wrap(rig.Free.Yaw - _yaw));
             _pitchGoal = Math.Clamp(_pitchGoal + (rig.Free.Pitch - _pitch), -1.2f, 1.45f);
         }
+        Zoom(rig);
         _yaw = Wrap(_yaw + Wrap(_yawGoal - _yaw) * k);
         _pitch += (_pitchGoal - _pitch) * k;
         if (!_followSet) { _follow = pos; _followSet = true; }
@@ -159,6 +165,38 @@ public sealed class DirectControlMod : IMod
         _c.Log(why);
     }
 
+    /// <summary>
+    /// Pinch / wheel: the free camera turns wheel notches into its fly speed steps; we take those steps as zoom and reset them.
+    /// Zooming in past the nearest distance goes to first person, zooming out of first person comes back.
+    /// </summary>
+    void Zoom(CameraRig rig)
+    {
+        if (_distSetting != _s.Distance) { _distSetting = _s.Distance; _dist = _s.Distance; }
+        if (!rig.IsFree) return;
+        try
+        {
+            const BindingFlags priv = BindingFlags.Instance | BindingFlags.NonPublic;
+            _speedStepField ??= typeof(FreeCamera).GetField("_speedStep", priv);
+            _speedShownField ??= typeof(FreeCamera).GetField("_speedShownLeft", priv);
+            if (_speedStepField?.GetValue(rig.Free) is not int notches || notches == 0) return;
+            _speedStepField.SetValue(rig.Free, 0);
+            _speedShownField?.SetValue(rig.Free, 0f);   // no "speed" readout: it's a zoom here
+            if (_firstPerson)
+            {
+                if (notches < 0) { _firstPerson = false; _dist = 12; }
+                return;
+            }
+            const float near = 12, far = 120;
+            if (notches > 0 && _dist <= near + 0.01f) { _firstPerson = true; return; }
+            _dist = Math.Clamp(_dist * MathF.Pow(0.85f, notches), near, far);
+        }
+        catch (Exception e)
+        {
+            _c.Log("zoom unavailable: " + e.Message);
+            _speedStepField = null;
+        }
+    }
+
     void PlaceCamera(CameraRig rig, Vector3 pos)
     {
         // CameraState conventions: yaw 0 looks along -Z; the eye is Target + (cos p sin y, sin p, cos p cos y) * Distance
@@ -175,11 +213,35 @@ public sealed class DirectControlMod : IMod
         }
         else
         {
-            dist = _s.Distance;
+            dist = _dist > 0 ? _dist : _s.Distance;
             eye = pos + new Vector3(0, _s.LookHeight, 0) + back * dist;
         }
+        // keep the eye clear of the ground (and floors / map features under it), so the free camera's own guard never pushes it back and forth
+        float ground = rig.EyeGroundAt(eye.X, eye.Z, eye.Y) + 2.5f;
+        if (eye.Y < ground) eye.Y = ground;
         var state = new CameraState(eye, forward, Vector3.UnitY, eye + forward * dist, _yaw, _pitch, dist, true);
         rig.TakeOver(state, false);
+        // the host set this frame's camera before mods ran: hand it ours now, or it is drawn a frame late and the view shakes
+        ApplyNow(rig.Current);
+    }
+
+    void ApplyNow(CameraState state)
+    {
+        if (_host is null) return;
+        try
+        {
+            const BindingFlags any = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            _cameraSyncField ??= _host.GetType().GetField("CameraSync", any);
+            var sync = _cameraSyncField?.GetValue(_host);
+            if (sync is null) return;
+            _applyCamera ??= sync.GetType().GetMethod("ApplyCamera", any, null, new[] { typeof(CameraState) }, null);
+            _applyCamera?.Invoke(sync, new object[] { state });
+        }
+        catch (Exception e)
+        {
+            _c.Log("same-frame camera unavailable: " + e.Message);
+            _host = null;
+        }
     }
 
     void Steer(ModFrame f, ClientSession session, CharacterId id, Vector3 at)
@@ -246,6 +308,7 @@ public sealed class DirectControlMod : IMod
             _hostField ??= typeof(ModFrame).GetField("_host", BindingFlags.Instance | BindingFlags.NonPublic)
                 ?? throw new MissingFieldException("ModFrame._host");
             var host = _hostField.GetValue(f) ?? throw new NullReferenceException("host");
+            _host = host;
             if (_sessionMember is null)
             {
                 const BindingFlags any = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
