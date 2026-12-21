@@ -9,19 +9,34 @@ using System.Numerics;
 using System.Reflection;
 using Meitou.Data.Gameplay;
 using Meitou.Data.Gameplay.Combat;
+using Meitou.Data.Ui;
 using Meitou.Game.Host;
 using Meitou.Game.Host.Cameras;
 using Meitou.Game.Host.Input;
 using Meitou.Modding;
 using Meitou.Simulation;
+using Meitou.Simulation.Carrying;
 using Meitou.Simulation.Combat;
+using Meitou.Simulation.Items;
 using Meitou.Simulation.Player;
 
 namespace DirectControlMeitou;
 
+/// <summary>Third person: the game's camera with the pointer, or a free camera the mouse turns with an aim dot in the middle.</summary>
+public enum CameraStyle { Cursor, Free }
+
 /// <summary>The mod's settings (Settings → Mods → Direct Control).</summary>
 public sealed class DcSettings
 {
+    [Setting("Third person camera", Hint = "Cursor: the game's camera, clicks work. Free: the mouse turns the camera, aim with the dot in the middle, hold Alt for the pointer")]
+    public CameraStyle CameraMode { get; set; } = CameraStyle.Cursor;
+
+    [Setting("Free camera: Alt switches the pointer", Hint = "off: hold Alt for the pointer; on: tap Alt to switch it on and off")]
+    public bool AltToggles { get; set; }
+
+    [Setting("Free camera: reach to loot / open / take", Hint = "how close a body, container or item must be for the aim dot to offer it (world units)", Min = 10, Max = 80, Step = 1)]
+    public float InteractRange { get; set; } = 35;
+
     [Setting("Third person: camera distance", Hint = "the starting distance; pinch / wheel zooms while playing", Min = 10, Max = 120, Step = 1)]
     public float Distance { get; set; } = 30;
 
@@ -48,9 +63,6 @@ public sealed class DcSettings
 
     [Setting("Dodge: timing window (seconds)", Hint = "how long after pressing dodge a blow is dodged", Min = 0.2, Max = 0.8, Step = 0.05)]
     public float DodgeWindow { get; set; } = 0.4f;
-
-    [Setting("Attack: swing window (seconds)", Hint = "how long one attack press lets the character start a swing", Min = 0.2, Max = 1.5, Step = 0.05)]
-    public float SwingWindow { get; set; } = 0.6f;
 
     [Setting("Attack: reach to pick a target", Hint = "how far in front of the camera an enemy is picked (world units)", Min = 20, Max = 150, Step = 5)]
     public float TargetRange { get; set; } = 60;
@@ -97,7 +109,18 @@ public sealed class DirectControlMod : IMod
     // what the world was last told
     CharacterId _manualFor;
     bool _manualSent, _holdSent, _blockStance, _rightHeld;
-    double _swingUntil = -1;
+    double _pressAt = -1;          // the last attack press, for the swing timing log
+    bool _waitSwing;
+    CharacterId? _forcedTarget;   // an attack aimed with the free camera's dot
+    // the free camera's aim dot
+    enum AimKind { None, Attack, Loot, Open, Take }
+    AimKind _aimKind;
+    CharacterId _aimChar;
+    string _aimFixture = "";
+    int _aimItem;
+    string _aimLabel = "";
+    volatile bool _useAsked;
+    bool _useFree, _lastUseFree, _altCursor, _altWas, _leftHeld, _windowBroken;
     List<CharacterId> _followers = new();
 
     static FieldInfo? _hostField, _speedStepField, _speedShownField, _cameraSyncField, _configField;
@@ -114,10 +137,12 @@ public sealed class DirectControlMod : IMod
         c.AddKeyAction("attack", "Direct Control: attack", _ => _attackAsked = true, Binding.Of(Key.U));
         _blockKey = c.AddKeyAction("block", "Direct Control: block / perfect block", _ => _blockPressed = true, Binding.Of(Key.G));
         c.AddKeyAction("dodge", "Direct Control: dodge", _ => _dodgeAsked = true, Binding.Of(Key.Z));
+        c.AddKeyAction("interact", "Direct Control: loot / open / take (aim dot)", _ => _useAsked = true, Binding.Of(Key.N));
+        c.AddWindow("aim", MyGuiReader.ParseLayout(AimLayout), BindAim);
         c.AddSystem("guard", _ => _guard = new GuardSystem(Console.WriteLine), SystemAnchor.End);
         c.AddCombatMove((world, id, tick) => _guard?.AirMove(world, id, tick));
         c.AddFrame(Frame);
-        c.Log("0.3.2 loaded: V on/off, X view, move keys walk, U attack, G block / perfect block, Z dodge");
+        c.Log("0.3.3 loaded: V on/off, X view, move keys walk, U / click attack, G block / perfect block, Z dodge, N loot / open / take, Alt pointer (free camera)");
     }
 
     // ------------------------------------------------------------------ the frame
@@ -159,17 +184,32 @@ public sealed class DirectControlMod : IMod
         var before = Find(f.PreviousSnapshot, who);
         var pos = before is null ? now.Position : Vector3.Lerp(before.Position, now.Position, Math.Clamp(f.Alpha, 0, 1));
 
+        // which camera: first person and the Free style fly the free camera; Alt brings the pointer back (the game's camera)
+        bool alt = f.Alt;
+        if (_s.AltToggles) { if (alt && !_altWas) _altCursor = !_altCursor; }
+        else _altCursor = alt;
+        _altWas = alt;
+        _useFree = _firstPerson || _s.CameraMode == CameraStyle.Free && !_altCursor;
+        if (_useFree != _lastUseFree) { _placed = false; _lastUseFree = _useFree; }
+
         Camera(f, session, rig, now, pos);
+
+        bool aiming = _useFree && rig.IsFree;
+        if (aiming) Aim(f, now); else _aimKind = AimKind.None;
+        SyncAimWindow(aiming);
 
         // down, knocked out, carried: hands off, so it gets up as the game has it
         if (now.Down)
         {
             StopMoving(f, send: false);
+            _useAsked = false;
             return;
         }
 
         Defend(f, who);
+        Use(f, who, aiming);
         Attack(f, who, now);
+        SwingLog(f, now);
         Follow(f, who);
         if (!f.Paused) Steer(f, session, who, now.Position);
         if (_guard?.TakePerfect(who) == true) Notice(f, "PERFECT block");
@@ -201,6 +241,10 @@ public sealed class DirectControlMod : IMod
         _lastFrame = _clock.Elapsed.TotalSeconds;
         _on = true;
         EdgeScroll(false);
+        // the attack comes first: a Block stance left on by 0.3.0 - 0.3.2 (or a save made with it) goes off once
+        _blockStance = true;
+        SetBlockStance(f, false);
+        _lastUseFree = !_useFree;
         Notice(f, "ON (" + (_firstPerson ? "first" : "third") + " person)");
         _c.Log("on: " + Name(f, who));
     }
@@ -213,6 +257,8 @@ public sealed class DirectControlMod : IMod
         StopFollowers(f);
         _on = false;
         EdgeScroll(true);
+        _aimKind = AimKind.None;
+        SyncAimWindow(false);
         // back to the strategy camera, its pivot where the view meets the ground
         if (rig.IsFree) rig.TakeOver(rig.Current, true);
         Notice(f, why);
@@ -242,7 +288,7 @@ public sealed class DirectControlMod : IMod
             // What the player turned / tilted / zoomed since our last placing (rotate keys, drag, wheel, pinch, zoom keys): measured against the
             // camera as it stood right AFTER that placing, its own limits already applied, so a clamp never reads as a turn (0.3.0 / 0.3.1 read it
             // against our own wanted values and the two pulled at each other: the camera stuck).
-            if (_placed && !rig.IsFree && !_firstPerson)
+            if (_placed && !rig.IsFree && !_useFree)
             {
                 float dYaw = Wrap(rig.Strategy.Yaw - _placedYaw);
                 float dPitch = rig.Strategy.Pitch - _placedPitch;
@@ -256,7 +302,7 @@ public sealed class DirectControlMod : IMod
                     if (ratio < 1 && _dist <= KenshiCameraMin + 0.5f) { _firstPerson = true; Notice(f, "first person"); }
                 }
             }
-            else if (_placed && rig.IsFree && _firstPerson)
+            else if (_placed && rig.IsFree && _useFree)
             {
                 _yawGoal = Wrap(_yawGoal + Wrap(rig.Free.Yaw - _placedYaw));
                 _pitchGoal = Math.Clamp(_pitchGoal + (rig.Free.Pitch - _placedPitch), StrategyCamera.MinPitch, StrategyCamera.MaxPitch);
@@ -270,6 +316,7 @@ public sealed class DirectControlMod : IMod
         _follow = Vector3.Lerp(_follow, pos, k);
 
         if (_firstPerson) PlaceFirstPerson(rig, _follow);
+        else if (_useFree) PlaceFreeThird(rig, _follow);
         else PlaceThirdPerson(rig, _follow);
         CameraLog(rig, pos, t);
     }
@@ -306,6 +353,28 @@ public sealed class DirectControlMod : IMod
         ApplyNow(rig.Current);
     }
 
+    /// <summary>
+    /// Third person, Free style: the free camera behind the character, the mouse turning it (the game's mouse look); no pointer, the aim dot in
+    /// the middle picks what a click or the interact key acts on.
+    /// </summary>
+    void PlaceFreeThird(CameraRig rig, Vector3 pos)
+    {
+        var back = new Vector3(MathF.Cos(_pitch) * MathF.Sin(_yaw), MathF.Sin(_pitch), MathF.Cos(_pitch) * MathF.Cos(_yaw));
+        var target = pos + new Vector3(0, CharacterHeight, 0);
+        var eye = target + back * _dist;
+        float ground = rig.EyeGroundAt(eye.X, eye.Z, eye.Y) + 2.5f;
+        if (eye.Y < ground) eye.Y = ground;
+        var forward = target - eye;
+        if (forward.LengthSquared() < 1e-6f) forward = -back;
+        forward = Vector3.Normalize(forward);
+        var state = new CameraState(eye, forward, Vector3.UnitY, target, _yaw, _pitch, _dist, true);
+        rig.TakeOver(state, false);
+        _placedYaw = rig.Free.Yaw;
+        _placedPitch = rig.Free.Pitch;
+        _placed = true;
+        ApplyNow(rig.Current);
+    }
+
     /// <summary>First person: the free camera at the eyes (the game's free camera takes no clicks; zoom out or X for third person).</summary>
     void PlaceFirstPerson(CameraRig rig, Vector3 pos)
     {
@@ -330,7 +399,7 @@ public sealed class DirectControlMod : IMod
     /// </summary>
     void Zoom(ModFrame f, ClientSession session, CameraRig rig)
     {
-        if (!_firstPerson || !rig.IsFree) return;
+        if (!_useFree || !rig.IsFree) return;
         try
         {
             const BindingFlags priv = BindingFlags.Instance | BindingFlags.NonPublic;
@@ -339,7 +408,15 @@ public sealed class DirectControlMod : IMod
             if (_speedStepField?.GetValue(rig.Free) is not int notches || notches == 0) return;
             _speedStepField.SetValue(rig.Free, 0);
             _speedShownField?.SetValue(rig.Free, 0f);
-            if (notches < 0) { _firstPerson = false; _dist = KenshiCameraMin + 4; Notice(f, "third person"); }
+            if (_firstPerson)
+            {
+                if (notches < 0) { _firstPerson = false; _dist = KenshiCameraMin + 4; Notice(f, "third person"); }
+            }
+            else
+            {
+                _dist = Math.Clamp(_dist * MathF.Pow(0.88f, notches), KenshiCameraMin, 120);
+                if (notches > 0 && _dist <= KenshiCameraMin + 0.5f) { _firstPerson = true; Notice(f, "first person"); }
+            }
         }
         catch (Exception e)
         {
@@ -485,7 +562,8 @@ public sealed class DirectControlMod : IMod
         {
             _attackAsked = false;
             asked = true;
-            target ??= PickTarget(f, me);
+            target ??= _forcedTarget ?? PickTarget(f, me);
+            _forcedTarget = null;
             if (target is null)
             {
                 if (_s.AirSwing) _c.Enqueue(new GuardCommand(who, GuardCommand.AirSwing, true, 0) { Tick = f.Tick });
@@ -497,14 +575,178 @@ public sealed class DirectControlMod : IMod
         if (asked && target is { } aim)
         {
             _c.Enqueue(new AttackOrder(new List<CharacterId> { who }, aim) { Tick = f.Tick });
-            _swingUntil = t + _s.SwingWindow;
             SetBlockStance(f, false);
             Notice(f, "attack > " + Name(f, aim));
-            _c.Log("attack: " + Name(f, aim));
+            _c.Log($"attack: {Name(f, aim)} (in combat {me.InCombat}, swinging {me.Attacking})");
+            _pressAt = t;
+            _waitSwing = !me.Attacking;
         }
+    }
 
-        // outside a swing window the Block stance holds its swings back
-        if (t >= _swingUntil) SetBlockStance(f, true);
+    /// <summary>How long from an attack press to the swing starting, and what held it back if none came: for the bug report.</summary>
+    void SwingLog(ModFrame f, CharacterSnapshot me)
+    {
+        if (!_waitSwing) return;
+        double ms = (_clock.Elapsed.TotalSeconds - _pressAt) * 1000;
+        if (me.Attacking)
+        {
+            _waitSwing = false;
+            Notice(f, "SWING");
+            _c.Log($"swing: started {ms:0} ms after the press");
+        }
+        else if (ms > 3000)
+        {
+            _waitSwing = false;
+            _c.Log($"swing: none 3 s after the press (in combat {me.InCombat}, combat mode {me.CombatMode}, threatened {me.Threatened})");
+        }
+    }
+
+    // ------------------------------------------------------------------ the free camera's aim dot
+
+    const string AimLayout = """
+        <MyGUI type="Layout">
+          <Widget type="Widget" skin="PanelEmpty" position_real="0 0 1 1" layer="Back" name="dcAimRoot">
+            <Property key="NeedMouse" value="false"/>
+            <Widget type="TextBox" skin="Kenshi_TextboxStandardText" position_real="0.46 0.45 0.08 0.1" name="dcCross">
+              <Property key="TextAlign" value="Center VCenter"/>
+              <Property key="NeedMouse" value="false"/>
+              <Property key="FontName" value="Kenshi_PaintedTextFont_Medium"/>
+            </Widget>
+            <Widget type="TextBox" skin="Kenshi_TextboxStandardText" position_real="0.2 0.555 0.6 0.05" name="dcLabel">
+              <Property key="TextAlign" value="Center VCenter"/>
+              <Property key="NeedMouse" value="false"/>
+            </Widget>
+          </Widget>
+        </MyGUI>
+        """;
+
+    /// <summary>The aim window's drawing: the dot, coloured by what it is on, and a line naming the action.</summary>
+    void BindAim(UiWindowBind bind)
+    {
+        var b = bind.Bindings;
+        string colour = _aimKind switch
+        {
+            AimKind.Attack => "1 0.25 0.2",
+            AimKind.Loot => "1 0.85 0.3",
+            AimKind.Open => "0.45 1 0.45",
+            AimKind.Take => "0.6 0.85 1",
+            _ => "1 1 1",
+        };
+        b.Text["dcCross"] = _aimKind == AimKind.None ? "+" : "( + )";
+        b.Properties["dcCross"] = new Dictionary<string, string> { ["TextColour"] = colour };
+        if (_aimKind == AimKind.None) { b.Text["dcLabel"] = " "; bind.Hide("dcLabel"); return; }
+        b.Text["dcLabel"] = _aimLabel;
+        b.Properties["dcLabel"] = new Dictionary<string, string> { ["TextColour"] = colour };
+    }
+
+    void SyncAimWindow(bool want)
+    {
+        if (_windowBroken) return;
+        try
+        {
+            bool open = _c.Interface.IsWindowOpen("aim");
+            if (want && !open) _c.Interface.OpenWindow("aim");
+            else if (!want && open) _c.Interface.CloseWindow("aim");
+        }
+        catch (Exception e)
+        {
+            _windowBroken = true;
+            _c.Log("aim dot unavailable: " + e.Message);
+        }
+    }
+
+    /// <summary>What the dot in the middle of the screen is on: an enemy, a body to loot, a container, an item on the ground (nearest along the view).</summary>
+    void Aim(ModFrame f, CharacterSnapshot me)
+    {
+        _aimKind = AimKind.None;
+        if (f.Ray(f.ScreenSize / 2) is not { } ray) return;
+        var o = ray.Origin;
+        var d = Vector3.Normalize(ray.Direction);
+        float best = float.MaxValue;
+
+        foreach (var c in f.Snapshot.Characters)
+        {
+            if (c.Id == me.Id || c.IsPlayer) continue;
+            bool enemy = Enemy(f, c), body = c.Down;
+            if (!enemy && !body) continue;
+            if (Vector3.Distance(c.Position, me.Position) > (enemy ? _s.TargetRange : _s.InteractRange)) continue;
+            float score = AimScore(o, d, c.Position + new Vector3(0, body ? 3 : 9, 0), 7);
+            if (score < 0 || score >= best) continue;
+            best = score;
+            _aimChar = c.Id;
+            _aimKind = enemy ? AimKind.Attack : AimKind.Loot;
+            _aimLabel = enemy ? $"ATTACK  {c.Name}   [click / U]"
+                : c.NoLootGuilt ? $"SEARCH  {c.Name}   [click / N]" : $"SCAVENGE  {c.Name}  (theft)   [click / N]";
+        }
+        foreach (var spot in f.Snapshot.Containers)
+        {
+            if (Vector3.Distance(spot.Position, me.Position) > _s.InteractRange) continue;
+            float score = AimScore(o, d, spot.Position + new Vector3(0, 4, 0), 8);
+            if (score < 0 || score >= best) continue;
+            best = score;
+            _aimKind = AimKind.Open;
+            _aimFixture = spot.Id;
+            _aimLabel = f.Snapshot.TheftContainers.Contains(spot.Id) ? "OPEN  container  (theft)   [click / N]" : "OPEN  container   [click / N]";
+        }
+        foreach (var item in f.Snapshot.GroundItems)
+        {
+            if (Vector3.Distance(item.Position, me.Position) > _s.InteractRange) continue;
+            float score = AimScore(o, d, item.Position + new Vector3(0, 1, 0), 4);
+            if (score < 0 || score >= best) continue;
+            best = score;
+            _aimKind = AimKind.Take;
+            _aimItem = item.Id;
+            _aimLabel = $"TAKE  {item.Name}   [click / N]";
+        }
+        if (_aimKind == AimKind.Open) f.Outline(_aimFixture, new Vector4(0.45f, 1, 0.45f, 0.9f));
+    }
+
+    /// <summary>A point's distance along the view ray, plus a penalty for how far off the ray it is; -1 when behind or off by more than <paramref name="radius"/>.</summary>
+    static float AimScore(Vector3 o, Vector3 d, Vector3 p, float radius)
+    {
+        var v = p - o;
+        float along = Vector3.Dot(v, d);
+        if (along <= 0) return -1;
+        float off = (v - d * along).Length();
+        return off > radius ? -1 : along + off * 2;
+    }
+
+    /// <summary>A left click or the interact key with the free camera: the action the dot offers (an attack goes through the attack path).</summary>
+    void Use(ModFrame f, CharacterId who, bool aiming)
+    {
+        bool left = f.Held(MouseButton.Left);
+        bool click = aiming && left && !_leftHeld;
+        _leftHeld = left;
+        bool key = _useAsked;
+        _useAsked = false;
+        if (!click && !key) return;
+
+        var me = new List<CharacterId> { who };
+        switch (aiming ? _aimKind : AimKind.None)
+        {
+            case AimKind.Attack:
+                _forcedTarget = _aimChar;
+                _attackAsked = true;
+                break;
+            case AimKind.Loot:
+                _c.Enqueue(new OpenLootOrder(me, _aimChar) { Tick = f.Tick });
+                Notice(f, "loot");
+                _c.Log("loot: " + Name(f, _aimChar));
+                break;
+            case AimKind.Open:
+                _c.Enqueue(new OpenContainerOrder(me, _aimFixture) { Tick = f.Tick });
+                Notice(f, "open");
+                _c.Log("open: " + _aimFixture);
+                break;
+            case AimKind.Take:
+                _c.Enqueue(new PickUpItemOrder(me, _aimItem) { Tick = f.Tick });
+                Notice(f, "take");
+                _c.Log("take: item " + _aimItem);
+                break;
+            default:
+                if (click) _attackAsked = true;   // a click on nothing: an attack as U (the nearest enemy in front, or a swing at the air)
+                break;
+        }
     }
 
     CharacterId? PickTarget(ModFrame f, CharacterSnapshot me)
