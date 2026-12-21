@@ -1,4 +1,4 @@
-Direct Control (Meitou) 0.3.1 - WASD, third / first person camera, attack, block / perfect block / dodge, squad follow
+Direct Control (Meitou) 0.3.2 - WASD, third / first person camera, attack, block / perfect block / dodge, squad follow
 For KenshiDroid (MeitouClient 0.28.1). A new mod written on Meitou's code-mod API;
 the RE_Kenshi "Direct Control" plugin does not run on KenshiDroid.
 

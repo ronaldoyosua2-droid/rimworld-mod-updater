@@ -89,6 +89,10 @@ public sealed class DirectControlMod : IMod
     double _lastFrame, _lastOrder;
     Vector2 _lastDir;
     float _dist = -1, _distSetting = -1, _placedDist;
+    float _placedYaw, _placedPitch;   // the strategy camera as it stood right after our last placing (its own limits applied)
+    bool _placed;
+    double _camLogAt;
+    bool _edgeTaken; bool? _edgeWas;   // the game's Edge scrolling, off while Direct Control is on
 
     // what the world was last told
     CharacterId _manualFor;
@@ -96,7 +100,7 @@ public sealed class DirectControlMod : IMod
     double _swingUntil = -1;
     List<CharacterId> _followers = new();
 
-    static FieldInfo? _hostField, _speedStepField, _speedShownField, _cameraSyncField;
+    static FieldInfo? _hostField, _speedStepField, _speedShownField, _cameraSyncField, _configField;
     static MemberInfo? _sessionMember;
     static MethodInfo? _applyCamera;
     object? _host;
@@ -113,7 +117,7 @@ public sealed class DirectControlMod : IMod
         c.AddSystem("guard", _ => _guard = new GuardSystem(Console.WriteLine), SystemAnchor.End);
         c.AddCombatMove((world, id, tick) => _guard?.AirMove(world, id, tick));
         c.AddFrame(Frame);
-        c.Log("0.3.1 loaded: V on/off, X view, move keys walk, U attack, G block / perfect block, Z dodge");
+        c.Log("0.3.2 loaded: V on/off, X view, move keys walk, U attack, G block / perfect block, Z dodge");
     }
 
     // ------------------------------------------------------------------ the frame
@@ -146,7 +150,7 @@ public sealed class DirectControlMod : IMod
             ReleaseManual(f);
             SetBlockStance(f, false);
             _controlled = who;
-            _aimSet = _followSet = false;
+            _aimSet = _followSet = _placed = false;
             _c.Log("controlling " + Name(f, who));
         }
 
@@ -193,9 +197,10 @@ public sealed class DirectControlMod : IMod
     {
         if (PickControlled(f) is not { } who) { Notice(f, "select one of your characters first", true); return; }
         _controlled = who;
-        _aimSet = _followSet = false;
+        _aimSet = _followSet = _placed = false;
         _lastFrame = _clock.Elapsed.TotalSeconds;
         _on = true;
+        EdgeScroll(false);
         Notice(f, "ON (" + (_firstPerson ? "first" : "third") + " person)");
         _c.Log("on: " + Name(f, who));
     }
@@ -207,6 +212,7 @@ public sealed class DirectControlMod : IMod
         SetBlockStance(f, false);
         StopFollowers(f);
         _on = false;
+        EdgeScroll(true);
         // back to the strategy camera, its pivot where the view meets the ground
         if (rig.IsFree) rig.TakeOver(rig.Current, true);
         Notice(f, why);
@@ -233,17 +239,27 @@ public sealed class DirectControlMod : IMod
         }
         else
         {
-            // what the player turned / zoomed since we last placed the camera (its own rotate keys, Ctrl + stick, pinch, wheel)
-            float camYaw = rig.IsFree ? rig.Free.Yaw : rig.Strategy.Yaw;
-            float camPitch = rig.IsFree ? rig.Free.Pitch : rig.Strategy.Pitch;
-            _yawGoal = Wrap(_yawGoal + Wrap(camYaw - _yaw));
-            _pitchGoal = Math.Clamp(_pitchGoal + (camPitch - _pitch), -0.2f, 1.2f);
-            if (!rig.IsFree && !_firstPerson && _placedDist > 0)
+            // What the player turned / tilted / zoomed since our last placing (rotate keys, drag, wheel, pinch, zoom keys): measured against the
+            // camera as it stood right AFTER that placing, its own limits already applied, so a clamp never reads as a turn (0.3.0 / 0.3.1 read it
+            // against our own wanted values and the two pulled at each other: the camera stuck).
+            if (_placed && !rig.IsFree && !_firstPerson)
             {
-                float ratio = rig.Strategy.Distance / _placedDist;
-                _dist = Math.Clamp(_dist * ratio, KenshiCameraMin, 120);
-                // zoomed in to the nearest: first person
-                if (ratio < 0.999f && _dist <= KenshiCameraMin + 0.5f) { _firstPerson = true; Notice(f, "first person"); }
+                float dYaw = Wrap(rig.Strategy.Yaw - _placedYaw);
+                float dPitch = rig.Strategy.Pitch - _placedPitch;
+                float ratio = _placedDist > 0 ? rig.Strategy.Distance / _placedDist : 1;
+                _yawGoal = Wrap(_yawGoal + dYaw);
+                _pitchGoal = Math.Clamp(_pitchGoal + dPitch, StrategyCamera.MinPitch, StrategyCamera.MaxPitch);
+                if (MathF.Abs(ratio - 1) > 0.001f)
+                {
+                    _dist = Math.Clamp(_dist * ratio, KenshiCameraMin, 120);
+                    // zoomed in to the nearest: first person
+                    if (ratio < 1 && _dist <= KenshiCameraMin + 0.5f) { _firstPerson = true; Notice(f, "first person"); }
+                }
+            }
+            else if (_placed && rig.IsFree && _firstPerson)
+            {
+                _yawGoal = Wrap(_yawGoal + Wrap(rig.Free.Yaw - _placedYaw));
+                _pitchGoal = Math.Clamp(_pitchGoal + (rig.Free.Pitch - _placedPitch), StrategyCamera.MinPitch, StrategyCamera.MaxPitch);
             }
         }
         Zoom(f, session, rig);
@@ -255,6 +271,20 @@ public sealed class DirectControlMod : IMod
 
         if (_firstPerson) PlaceFirstPerson(rig, _follow);
         else PlaceThirdPerson(rig, _follow);
+        CameraLog(rig, pos, t);
+    }
+
+    /// <summary>Once a second while on: where the character and the camera are, for the bug report.</summary>
+    void CameraLog(CameraRig rig, Vector3 pos, double t)
+    {
+        if (t < _camLogAt) return;
+        _camLogAt = t + 1;
+        var cur = rig.Current;
+        static string V(Vector3 v) => $"{v.X:0},{v.Y:0},{v.Z:0}";
+        const float deg = 180 / MathF.PI;
+        _c.Log($"camera: {(_firstPerson ? "first" : "third")} {(rig.IsFree ? "free" : "strategy")}, char {V(pos)}, pivot {V(cur.Target)}, eye {V(cur.Eye)}, "
+            + $"yaw {_yaw * deg:0}/{rig.Strategy.Yaw * deg:0}, pitch {_pitch * deg:0}/{rig.Strategy.Pitch * deg:0}, dist {_dist:0}/{rig.Strategy.Distance:0}, "
+            + $"edge {(_edgeTaken ? "off" : "game")}");
     }
 
     const float KenshiCameraMin = 10;   // KenshiCamera.MinDistance: the strategy camera's nearest
@@ -265,8 +295,13 @@ public sealed class DirectControlMod : IMod
     /// </summary>
     void PlaceThirdPerson(CameraRig rig, Vector3 pos)
     {
+        _pitch = Math.Clamp(_pitch, StrategyCamera.MinPitch, StrategyCamera.MaxPitch);
         rig.Place(new Vector2(pos.X, pos.Z), _yaw, _pitch, _dist, pos.Y + CharacterHeight);
-        _placedDist = _dist;
+        // what the camera really holds now (its limits applied): the next frame's turns and zooms are read against this
+        _placedYaw = rig.Strategy.Yaw;
+        _placedPitch = rig.Strategy.Pitch;
+        _placedDist = rig.Strategy.Distance;
+        _placed = true;
         // the host set this frame's camera before mods ran: hand it ours now, or it is drawn a frame late and the view shakes
         ApplyNow(rig.Current);
     }
@@ -283,6 +318,9 @@ public sealed class DirectControlMod : IMod
         if (eye.Y < ground) eye.Y = ground;
         var state = new CameraState(eye, forward, Vector3.UnitY, eye + forward * 20, _yaw, _pitch, 20, true);
         rig.TakeOver(state, false);
+        _placedYaw = rig.Free.Yaw;
+        _placedPitch = rig.Free.Pitch;
+        _placed = true;
         ApplyNow(rig.Current);
     }
 
@@ -307,6 +345,39 @@ public sealed class DirectControlMod : IMod
         {
             _c.Log("zoom unavailable: " + e.Message);
             _speedStepField = null;
+        }
+    }
+
+    /// <summary>
+    /// The game's Edge scrolling (the pointer at a screen edge pans the camera) off while Direct Control is on, put back as it was when it goes off.
+    /// The host copies it to the camera every frame, so it is the setting itself that changes.
+    /// </summary>
+    void EdgeScroll(bool restore)
+    {
+        try
+        {
+            if (_host is null) return;
+            _configField ??= _host.GetType().GetField("Config", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            var config = _configField?.GetValue(_host);
+            var prop = config?.GetType().GetProperty("EdgeScroll");
+            if (prop is null) return;
+            if (!restore && !_edgeTaken)
+            {
+                _edgeWas = (bool?)prop.GetValue(config);
+                prop.SetValue(config, (bool?)false);
+                _edgeTaken = true;
+                _c.Log("edge scrolling off while on");
+            }
+            else if (restore && _edgeTaken)
+            {
+                prop.SetValue(config, _edgeWas);
+                _edgeTaken = false;
+                _c.Log("edge scrolling back");
+            }
+        }
+        catch (Exception e)
+        {
+            _c.Log("edge scrolling unavailable: " + e.Message);
         }
     }
 
