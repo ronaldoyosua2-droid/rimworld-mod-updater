@@ -34,6 +34,9 @@ public sealed class DcSettings
     [Setting("Free camera: Alt switches the pointer", Hint = "off: hold Alt for the pointer; on: tap Alt to switch it on and off")]
     public bool AltToggles { get; set; }
 
+    [Setting("Free camera: mouse clicks act", Hint = "off: only the keys act (U attacks, N loots / opens / takes), so a trackpad tap does nothing; on: a left click does what the aim dot offers")]
+    public bool ClicksAct { get; set; }
+
     [Setting("Free camera: reach to loot / open / take", Hint = "how close a body, container or item must be for the aim dot to offer it (world units)", Min = 10, Max = 80, Step = 1)]
     public float InteractRange { get; set; } = 35;
 
@@ -72,6 +75,24 @@ public sealed class DcSettings
 
     [Setting("Swing at the air", Hint = "the attack key with no target plays a swing (animation only, it hits nothing)")]
     public bool AirSwing { get; set; } = true;
+
+    [Setting("Keep the weapon drawn (seconds)", Hint = "the attack key draws the weapon and keeps it out this long after the last press; 0 = as the game does", Min = 0, Max = 60, Step = 1)]
+    public int KeepDrawn { get; set; } = 10;
+
+    [Setting("Floor follows the character", Hint = "the shown floor changes when the character you control goes up or down one")]
+    public bool FloorFollows { get; set; } = true;
+
+    [Setting("Skip time: hours", Hint = "game hours per press; the game really runs, so training, hunger and healing go on", Min = 1, Max = 24, Step = 1)]
+    public int SkipHours { get; set; } = 6;
+
+    [Setting("Skip time: speed", Hint = "how fast the game runs while skipping; lower it if the phone struggles", Min = 2, Max = 20, Step = 1)]
+    public int SkipSpeed { get; set; } = 10;
+
+    [Setting("Skip time: stop when hunger falls to", Hint = "any of your characters; 300 = full; 0 = never stop for hunger", Min = 0, Max = 280, Step = 10)]
+    public int SkipHunger { get; set; } = 150;
+
+    [Setting("Skip time: stop for an enemy within", Hint = "world units from any of your characters (10 = 1 metre); 0 = only when attacked", Min = 0, Max = 800, Step = 25)]
+    public int SkipEnemyRange { get; set; } = 250;
 
     [Setting("Squad follows", Hint = "your other selected characters follow the one you control")]
     public bool SquadFollows { get; set; } = true;
@@ -122,6 +143,18 @@ public sealed class DirectControlMod : IMod
     volatile bool _useAsked;
     bool _useFree, _lastUseFree, _altCursor, _altWas, _leftHeld, _windowBroken;
     List<CharacterId> _followers = new();
+    // the floor the controlled character was last seen on, and the one it may be changing to
+    int? _floorSeen, _floorNext;
+    double _floorSince;
+    // the time skip
+    enum SkipKind { None, Hours, Morning }
+    volatile int _skipAsked;
+    bool _skipping, _skipWindowBroken;
+    double _skipStart, _skipUntil, _skipSpeed, _skipBack, _skipRealStart;
+    long _skipEpoch;
+    string _skipLabel = " ";
+    readonly Dictionary<CharacterId, BodyStatus> _skipBodies = new();
+    readonly HashSet<CharacterId> _skipKnown = new();   // enemies already near when the skip started
 
     static FieldInfo? _hostField, _speedStepField, _speedShownField, _cameraSyncField, _configField;
     static MemberInfo? _sessionMember;
@@ -138,17 +171,22 @@ public sealed class DirectControlMod : IMod
         _blockKey = c.AddKeyAction("block", "Direct Control: block / perfect block", _ => _blockPressed = true, Binding.Of(Key.G));
         c.AddKeyAction("dodge", "Direct Control: dodge", _ => _dodgeAsked = true, Binding.Of(Key.Z));
         c.AddKeyAction("interact", "Direct Control: loot / open / take (aim dot)", _ => _useAsked = true, Binding.Of(Key.N));
+        c.AddKeyAction("skip", "Skip time: some hours (again: stop)", _ => _skipAsked = (int)SkipKind.Hours, Binding.Of(Key.Slash));
+        c.AddKeyAction("morning", "Skip time: until morning (again: stop)", _ => _skipAsked = (int)SkipKind.Morning, Binding.Of(Key.Backslash));
         c.AddWindow("aim", MyGuiReader.ParseLayout(AimLayout), BindAim);
+        c.AddWindow("skip", MyGuiReader.ParseLayout(SkipLayout), bind => bind.Bindings.Text["dcSkip"] = _skipLabel);
         c.AddSystem("guard", _ => _guard = new GuardSystem(Console.WriteLine), SystemAnchor.End);
+        c.AddSystem("draw", _ => new DrawSystem(), SystemAnchor.AfterPart(StandardParts.Combat));
         c.AddCombatMove((world, id, tick) => _guard?.AirMove(world, id, tick));
         c.AddFrame(Frame);
-        c.Log("0.3.3 loaded: V on/off, X view, move keys walk, U / click attack, G block / perfect block, Z dodge, N loot / open / take, Alt pointer (free camera)");
+        c.Log("0.3.4 loaded: V on/off, X view, move keys walk, U attack, G block / perfect block, Z dodge, N loot / open / take, Alt pointer (free camera), / skip hours, \\ skip to morning");
     }
 
     // ------------------------------------------------------------------ the frame
 
     void Frame(ModFrame f)
     {
+        SkipTime(f);   // works with Direct Control off too
         if (_broken) return;
         var session = SessionOf(f);
         if (session is null) return;
@@ -176,6 +214,7 @@ public sealed class DirectControlMod : IMod
             SetBlockStance(f, false);
             _controlled = who;
             _aimSet = _followSet = _placed = false;
+            _floorSeen = _floorNext = null;
             _c.Log("controlling " + Name(f, who));
         }
 
@@ -192,6 +231,7 @@ public sealed class DirectControlMod : IMod
         _useFree = _firstPerson || _s.CameraMode == CameraStyle.Free && !_altCursor;
         if (_useFree != _lastUseFree) { _placed = false; _lastUseFree = _useFree; }
 
+        FollowFloor(f, now);
         Camera(f, session, rig, now, pos);
 
         bool aiming = _useFree && rig.IsFree;
@@ -238,6 +278,7 @@ public sealed class DirectControlMod : IMod
         if (PickControlled(f) is not { } who) { Notice(f, "select one of your characters first", true); return; }
         _controlled = who;
         _aimSet = _followSet = _placed = false;
+        _floorSeen = _floorNext = null;
         _lastFrame = _clock.Elapsed.TotalSeconds;
         _on = true;
         EdgeScroll(false);
@@ -555,20 +596,23 @@ public sealed class DirectControlMod : IMod
         bool asked = false;
 
         bool right = f.Held(MouseButton.Right);
-        if (right && !_rightHeld && f.Hovered is { } hovered && Enemy(f, hovered)) { target = hovered; asked = true; }
+        // the Free camera attacks by the key only (a trackpad tap is a click), unless the setting lets clicks act
+        if (right && !_rightHeld && (!_useFree || _s.ClicksAct) && f.Hovered is { } hovered && Enemy(f, hovered)) { target = hovered; asked = true; }
         _rightHeld = right;
 
         if (_attackAsked)
         {
             _attackAsked = false;
             asked = true;
-            target ??= _forcedTarget ?? PickTarget(f, me);
+            target ??= _forcedTarget ?? (_aimKind == AimKind.Attack ? _aimChar : PickTarget(f, me));
             _forcedTarget = null;
+            Send(f, who, GuardCommand.Draw, true, _s.KeepDrawn);
             if (target is null)
             {
                 if (_s.AirSwing) _c.Enqueue(new GuardCommand(who, GuardCommand.AirSwing, true, 0) { Tick = f.Tick });
                 Notice(f, _s.AirSwing ? "swing" : "no enemy in front");
-                _c.Log("attack: no target in front");
+                _c.Log($"attack: no target in front (in combat {me.InCombat}, combat mode {me.CombatMode}, threatened {me.Threatened}, "
+                    + $"swinging {me.Attacking}, weapon drawn {me.WeaponDrawn}, {NearestOther(f, me)})");
             }
         }
 
@@ -577,10 +621,25 @@ public sealed class DirectControlMod : IMod
             _c.Enqueue(new AttackOrder(new List<CharacterId> { who }, aim) { Tick = f.Tick });
             SetBlockStance(f, false);
             Notice(f, "attack > " + Name(f, aim));
-            _c.Log($"attack: {Name(f, aim)} (in combat {me.InCombat}, swinging {me.Attacking})");
+            float away = Find(f.Snapshot, aim) is { } at ? Vector3.Distance(at.Position, me.Position) : -1;
+            _c.Log($"attack: {Name(f, aim)} at {away:0} (in combat {me.InCombat}, swinging {me.Attacking}, weapon drawn {me.WeaponDrawn})");
             _pressAt = t;
             _waitSwing = !me.Attacking;
         }
+    }
+
+    /// <summary>The nearest character that is not the player's, for the log: who an attack could have meant.</summary>
+    string NearestOther(ModFrame f, CharacterSnapshot me)
+    {
+        CharacterSnapshot? best = null;
+        float dist = float.MaxValue;
+        foreach (var c in f.Snapshot.Characters)
+        {
+            if (c.IsPlayer) continue;
+            float d = Vector3.Distance(c.Position, me.Position);
+            if (d < dist) { dist = d; best = c; }
+        }
+        return best is null ? "nobody near" : $"nearest {best.Name} at {dist:0}, hostile {best.HostileToPlayer}, down {best.Down}";
     }
 
     /// <summary>How long from an attack press to the swing starting, and what held it back if none came: for the bug report.</summary>
@@ -675,8 +734,8 @@ public sealed class DirectControlMod : IMod
             best = score;
             _aimChar = c.Id;
             _aimKind = enemy ? AimKind.Attack : AimKind.Loot;
-            _aimLabel = enemy ? $"ATTACK  {c.Name}   [click / U]"
-                : c.NoLootGuilt ? $"SEARCH  {c.Name}   [click / N]" : $"SCAVENGE  {c.Name}  (theft)   [click / N]";
+            _aimLabel = enemy ? $"ATTACK  {c.Name}   [U]"
+                : c.NoLootGuilt ? $"SEARCH  {c.Name}   [N]" : $"SCAVENGE  {c.Name}  (theft)   [N]";
         }
         foreach (var spot in f.Snapshot.Containers)
         {
@@ -686,7 +745,7 @@ public sealed class DirectControlMod : IMod
             best = score;
             _aimKind = AimKind.Open;
             _aimFixture = spot.Id;
-            _aimLabel = f.Snapshot.TheftContainers.Contains(spot.Id) ? "OPEN  container  (theft)   [click / N]" : "OPEN  container   [click / N]";
+            _aimLabel = f.Snapshot.TheftContainers.Contains(spot.Id) ? "OPEN  container  (theft)   [N]" : "OPEN  container   [N]";
         }
         foreach (var item in f.Snapshot.GroundItems)
         {
@@ -696,7 +755,7 @@ public sealed class DirectControlMod : IMod
             best = score;
             _aimKind = AimKind.Take;
             _aimItem = item.Id;
-            _aimLabel = $"TAKE  {item.Name}   [click / N]";
+            _aimLabel = $"TAKE  {item.Name}   [N]";
         }
         if (_aimKind == AimKind.Open) f.Outline(_aimFixture, new Vector4(0.45f, 1, 0.45f, 0.9f));
     }
@@ -711,20 +770,26 @@ public sealed class DirectControlMod : IMod
         return off > radius ? -1 : along + off * 2;
     }
 
-    /// <summary>A left click or the interact key with the free camera: the action the dot offers (an attack goes through the attack path).</summary>
+    /// <summary>
+    /// The interact key with the free camera: loots, opens or takes what the dot is on; never an attack. With the setting "mouse clicks act" a
+    /// left click does the same and attacks too.
+    /// </summary>
     void Use(ModFrame f, CharacterId who, bool aiming)
     {
         bool left = f.Held(MouseButton.Left);
-        bool click = aiming && left && !_leftHeld;
+        bool click = _s.ClicksAct && aiming && left && !_leftHeld;
         _leftHeld = left;
         bool key = _useAsked;
         _useAsked = false;
         if (!click && !key) return;
 
         var me = new List<CharacterId> { who };
+        // hands free: the game waits for a sheathed weapon before some work
+        if (_aimKind is AimKind.Loot or AimKind.Open or AimKind.Take) Send(f, who, GuardCommand.Draw, false);
         switch (aiming ? _aimKind : AimKind.None)
         {
             case AimKind.Attack:
+                if (!click) break;   // the attack has its own key
                 _forcedTarget = _aimChar;
                 _attackAsked = true;
                 break;
@@ -829,6 +894,175 @@ public sealed class DirectControlMod : IMod
     void Send(ModFrame f, CharacterId who, int kind, bool flag, float seconds = 0) =>
         _c.Enqueue(new GuardCommand(who, kind, flag, seconds) { Tick = f.Tick });
 
+    // ------------------------------------------------------------------ floors
+
+    /// <summary>
+    /// The shown floor (PageUp / PageDown) goes along when the controlled character changes floor; between changes the keys work as always. The
+    /// new floor has to hold for a moment, so a step on the stairs does not flip it back and forth.
+    /// </summary>
+    void FollowFloor(ModFrame f, CharacterSnapshot me)
+    {
+        if (!_s.FloorFollows) { _floorSeen = _floorNext = null; return; }
+        int floor = me.HeldFloor is { } held ? held.Floor : f.InteriorAt(me.Position)?.Floor ?? 0;
+        if (floor == _floorSeen) { _floorNext = null; return; }
+        double t = _clock.Elapsed.TotalSeconds;
+        if (_floorNext != floor) { _floorNext = floor; _floorSince = t; }
+        if (_floorSeen is not null && t - _floorSince < 0.2) return;
+        _c.Log($"floor: {(_floorSeen is { } was ? was.ToString() : "?")} -> {floor} (shown {f.ViewedFloor})");
+        f.ViewedFloor = floor;
+        _floorSeen = floor;
+        _floorNext = null;
+    }
+
+    // ------------------------------------------------------------------ time skip
+
+    const string SkipLayout = """
+        <MyGUI type="Layout">
+          <Widget type="Widget" skin="PanelEmpty" position_real="0.2 0.12 0.6 0.06" layer="Back" name="dcSkipRoot">
+            <Property key="NeedMouse" value="false"/>
+            <Widget type="TextBox" skin="Kenshi_TextboxStandardText" position_real="0 0 1 1" name="dcSkip">
+              <Property key="TextAlign" value="Center VCenter"/>
+              <Property key="NeedMouse" value="false"/>
+              <Property key="FontName" value="Kenshi_PaintedTextFont_Medium"/>
+            </Widget>
+          </Widget>
+        </MyGUI>
+        """;
+
+    /// <summary>
+    /// The time skip: the game runs at a high speed until some hours have passed or the sun rises, so everything goes on as it would (training,
+    /// hunger, healing). It ends early, back at 1x, when one of the player's characters is attacked, hurt, hungry or out cold, or an enemy comes
+    /// near; a second press or a change of speed by the player ends it too.
+    /// </summary>
+    void SkipTime(ModFrame f)
+    {
+        var asked = (SkipKind)_skipAsked;
+        _skipAsked = 0;
+        var clock = f.Snapshot.Clock;
+        double hours = clock.GameHours;
+
+        if (!_skipping)
+        {
+            if (asked == SkipKind.None) return;
+            if (SkipTrouble(f, starting: true) is { } no) { SkipNotice(f, "can't skip time: " + no, true); return; }
+            double until = hours + Math.Max(1, _s.SkipHours);
+            if (asked == SkipKind.Morning)
+            {
+                until = clock.Day * 24.0 + clock.Mode.Sunrise;
+                if (until <= hours + 0.05) until += 24;
+            }
+            double speed = Math.Clamp(_s.SkipSpeed, 2, ModInterface.MaxSpeed);
+            double was = _c.Interface.Speed;
+            if (!_c.Interface.SetSpeed(speed)) { SkipNotice(f, "can't skip time: the game refused the speed", true); return; }
+            _skipping = true;
+            (_skipStart, _skipUntil, _skipSpeed) = (hours, until, speed);
+            _skipBack = was > 0 ? was : 1;
+            _skipEpoch = f.Snapshot.Epoch;
+            _skipRealStart = _clock.Elapsed.TotalSeconds;
+            SkipNotice(f, asked == SkipKind.Morning ? $"skipping to morning ({until - hours:0.0} h)" : $"skipping {until - hours:0} h");
+            _c.Log($"skip: {asked}, hour {clock.HourOfDay:0.0}, {until - hours:0.00} h at {speed:0}x, {_skipBodies.Count} characters, {_skipKnown.Count} enemies already near");
+        }
+        else if (f.Snapshot.Epoch != _skipEpoch)
+        {
+            EndSkip(f, hours, null, "stopped (another game loaded)");   // the new game keeps its own speed
+        }
+        else if (_c.Interface.Speed != _skipSpeed)
+        {
+            EndSkip(f, hours, null, "stopped (speed changed)");   // the player chose a speed or paused: theirs stays
+        }
+        else if (asked != SkipKind.None) EndSkip(f, hours, _skipBack, "stopped");
+        else if (SkipTrouble(f, starting: false) is { } why) EndSkip(f, hours, 1, "stopped: " + why, true);
+        else if (hours >= _skipUntil) EndSkip(f, hours, _skipBack, "done");
+
+        if (_skipping)
+        {
+            double left = Math.Max(0, _skipUntil - hours);
+            _skipLabel = $"SKIPPING TIME   {(int)left} h {(int)(left * 60 % 60):00} min left   ({_skipSpeed:0}x)";
+        }
+        SyncSkipWindow(_skipping);
+    }
+
+    void EndSkip(ModFrame f, double hours, double? speed, string why, bool alarm = false)
+    {
+        _skipping = false;
+        if (speed is { } s) _c.Interface.SetSpeed(s);
+        double real = Math.Max(_clock.Elapsed.TotalSeconds - _skipRealStart, 0.001), passed = Math.Max(0, hours - _skipStart);
+        SkipNotice(f, "time skip " + why, alarm);
+        // what the phone managed: a game hour is 1200 / 11 seconds at 1x
+        _c.Log($"skip: {why}; {passed:0.00} h in {real:0.0} s, really {passed * 1200 / 11 / real:0.0}x of {_skipSpeed:0}x");
+        _skipBodies.Clear();
+        _skipKnown.Clear();
+    }
+
+    /// <summary>
+    /// What stops (or, <paramref name="starting"/>, prevents) a time skip, or null. Starting also notes how everyone is, so an old wound or an
+    /// enemy already standing near (a prisoner, say) does not stop it, only a change for the worse.
+    /// </summary>
+    string? SkipTrouble(ModFrame f, bool starting)
+    {
+        if (starting) { _skipBodies.Clear(); _skipKnown.Clear(); }
+        float limit = _s.SkipHunger / 100f;
+        var mine = new List<CharacterSnapshot>();
+        foreach (var c in f.Snapshot.Characters)
+        {
+            if (!c.IsPlayer) continue;
+            mine.Add(c);
+            string name = string.IsNullOrEmpty(c.Name) ? "a character" : c.Name;
+            if (c.InCombat || c.Threatened) return name + (c.InCombat ? " is in a fight" : " is being attacked");
+            if (c.Body is not { } b) continue;
+            if (!_skipBodies.TryGetValue(c.Id, out var was)) { _skipBodies[c.Id] = b; continue; }
+            if (b.Dead && !was.Dead) return name + " died";
+            if (b.Unconscious && !was.Unconscious) return name + " is out cold";
+            if (b.NeedsAid && !was.NeedsAid) return name + " needs first aid";
+            if (b.Blood < was.Blood - 0.15f) return name + " is losing blood";
+            if (b.WorstPart < was.WorstPart - 0.2f) return name + " is getting worse";
+            if (limit > 0 && (Fell(was.Hunger, b.Hunger, limit) || Fell(was.Hunger, b.Hunger, 1) || Fell(was.Hunger, b.Hunger, 0.5f)))
+                return $"{name} is hungry ({b.Hunger * 100:0})";
+            // healing and eating move the marks up, so a later fall counts from there
+            _skipBodies[c.Id] = was with
+            {
+                Dead = b.Dead, Unconscious = b.Unconscious, NeedsAid = b.NeedsAid,
+                Blood = MathF.Max(was.Blood, b.Blood), WorstPart = MathF.Max(was.WorstPart, b.WorstPart), Hunger = b.Hunger,
+            };
+        }
+        if (mine.Count == 0) return "no characters";
+
+        float range = _s.SkipEnemyRange;
+        if (range <= 0) return null;
+        foreach (var e in f.Snapshot.Characters)
+        {
+            if (e.IsPlayer || e.Down || e.Imprisoned || e.Asleep || !(e.HostileToPlayer || e.FightsPlayer) || _skipKnown.Contains(e.Id)) continue;
+            foreach (var c in mine)
+            {
+                if (Vector3.DistanceSquared(c.Position, e.Position) > range * range) continue;
+                if (!starting) return "an enemy is near" + (string.IsNullOrEmpty(e.Name) ? "" : $" ({e.Name})");
+                _skipKnown.Add(e.Id);
+                break;
+            }
+        }
+        return null;
+    }
+
+    static bool Fell(float from, float to, float mark) => from > mark && to <= mark;
+
+    void SkipNotice(ModFrame f, string text, bool error = false) => f.Notify(text, error);   // always shown: the player asked for the skip
+
+    void SyncSkipWindow(bool want)
+    {
+        if (_skipWindowBroken) return;
+        try
+        {
+            bool open = _c.Interface.IsWindowOpen("skip");
+            if (want && !open) _c.Interface.OpenWindow("skip");
+            else if (!want && open) _c.Interface.CloseWindow("skip");
+        }
+        catch (Exception e)
+        {
+            _skipWindowBroken = true;
+            _c.Log("skip line unavailable: " + e.Message);
+        }
+    }
+
     // ------------------------------------------------------------------ helpers
 
     static bool Held(ModFrame f, ClientSession session, InputAction action)
@@ -894,12 +1128,13 @@ public sealed class DirectControlMod : IMod
 
 /// <summary>
 /// The controlled character's defence and air swings: <see cref="Manual"/> on/off (Seconds 1 = Hard), block <see cref="Hold"/> held/released,
-/// a block tap (<see cref="Perfect"/>, a window of Seconds), <see cref="Dodge"/> pressed (a window of Seconds), an <see cref="AirSwing"/>. Queued
+/// a block tap (<see cref="Perfect"/>, a window of Seconds), <see cref="Dodge"/> pressed (a window of Seconds), an <see cref="AirSwing"/>, the
+/// weapon drawn for Seconds or let go (<see cref="Draw"/>, <see cref="DrawSystem"/>). Queued
 /// by the frame, handled by <see cref="GuardSystem"/> at the next tick.
 /// </summary>
 public sealed record GuardCommand(CharacterId Who, int Kind, bool Flag, float Seconds) : SimCommand
 {
-    public const int Manual = 0, Hold = 1, Dodge = 2, Perfect = 3, AirSwing = 4;
+    public const int Manual = 0, Hold = 1, Dodge = 2, Perfect = 3, AirSwing = 4, Draw = 5;
 }
 
 /// <summary>
@@ -926,6 +1161,7 @@ sealed class GuardSystem : ITickSystem, ICombatDefenceFilter
     // perfect blocks the frame shows (host thread reads)
     readonly ConcurrentQueue<CharacterId> _perfects = new();
     IReadOnlyList<CombatTechnique>? _techniques;
+    CombatSystem? _combat;
     int _asks;
 
     public GuardSystem(Action<string> log) => _log = log;
@@ -937,7 +1173,7 @@ sealed class GuardSystem : ITickSystem, ICombatDefenceFilter
         if (_techniques is null)
         {
             foreach (var system in world.Systems)
-                if (system is CombatSystem combat) { _techniques = combat.Techniques; break; }
+                if (system is CombatSystem combat) { _combat = combat; _techniques = combat.Techniques; break; }
             Log(_techniques is null ? "guard: no combat system found" : $"guard: ready, {_techniques.Count} techniques");
         }
         foreach (var command in commands)
@@ -961,14 +1197,17 @@ sealed class GuardSystem : ITickSystem, ICombatDefenceFilter
                     if (_guards.TryGetValue(g.Who, out var dodging)) dodging.DodgeUntil = Window(g.Seconds);
                     break;
                 case GuardCommand.AirSwing:
-                    int tech = AirTechnique(g.Who);
+                    var kind = WeaponOf(world, g.Who);
+                    int tech = AirTechnique(g.Who, kind);
                     if (tech >= 0)
                     {
                         var t = _techniques![tech];
                         float seconds = Math.Clamp(t.NumFrames / 30f / Math.Max(t.AnimSpeedMult, 0.1f), 0.4f, 1.6f);
                         _swings[g.Who] = new Swing(world.Tick, Window(seconds), tech);
+                        // anything but None: the game plays something of its own and the swing does not show
+                        Log($"air swing: {t.Name} ({kind?.ToString() ?? "?"}), {seconds:0.00} s, held back by {_combat?.ModMoveBlockOf(world, g.Who).ToString() ?? "?"}");
                     }
-                    else Log("air swing: no swing technique known for this weapon yet");
+                    else Log($"air swing: no swing technique for {kind?.ToString() ?? "this weapon"}");
                     break;
             }
         }
@@ -1044,11 +1283,27 @@ sealed class GuardSystem : ITickSystem, ICombatDefenceFilter
         return best;
     }
 
-    /// <summary>An attack of the weapon's moves for an air swing (the most likely standing one); -1 for none.</summary>
-    int AirTechnique(CharacterId who)
+    /// <summary>The kind of the weapon the character fights with, drawn or not; null when it has no fighter (or is an animal).</summary>
+    static WeaponKinds? WeaponOf(World world, CharacterId who)
+    {
+        var table = world.Characters;
+        return table.TryResolveNext(who, out int slot) && table.Cold(slot)?.Fighter is { IsAnimal: false } f
+            ? f.Unarmed ? WeaponKinds.Unarmed : f.Kind : null;
+    }
+
+    /// <summary>
+    /// An attack of the weapon in use for an air swing (the most likely standing one); -1 for none. Up to 0.3.3 it went by the last block or dodge
+    /// the game had picked, which after a fight could be one with no swing beside it.
+    /// </summary>
+    int AirTechnique(CharacterId who, WeaponKinds? kind)
     {
         var all = _techniques;
         if (all is null) return -1;
+        if (kind is { } k)
+        {
+            int own = Best(all, t => !t.IsBlock && !t.IsDodge && !t.IsStumbleDodge && t.Animal < 9 && (t.Kinds & k) != 0, false);
+            if (own >= 0) return own;
+        }
         var like = Like(who, -1);
         return Best(all, t => !t.IsBlock && !t.IsDodge && !t.IsStumbleDodge && SameMoves(t, like), false);
     }
@@ -1073,5 +1328,49 @@ sealed class GuardSystem : ITickSystem, ICombatDefenceFilter
         if (tick < s.Start || tick > s.End) return null;
         float progress = s.End > s.Start ? (tick - s.Start) / (float)(s.End - s.Start) : 1;
         return new CombatMove(_techniques[s.Technique], Math.Clamp(progress, 0, 1));
+    }
+}
+
+/// <summary>
+/// Keeps the controlled character's weapon in its hand for a while after an attack press (<see cref="GuardCommand.Draw"/>): out of a fight the game
+/// sheathes it every tick, so this puts it back right after the combat step and before the animation reads it. Only while the character stands,
+/// walks or follows; in a fight, at work, down, carried or swimming the game decides.
+/// </summary>
+sealed class DrawSystem : ITickSystem
+{
+    // written in Inputs (serial), read in Act (parallel)
+    readonly Dictionary<CharacterId, long> _until = new();
+
+    public void Inputs(World world, IReadOnlyList<SimCommand> commands)
+    {
+        foreach (var command in commands)
+        {
+            if (command is not GuardCommand { Kind: GuardCommand.Draw } g) continue;
+            if (g.Flag && g.Seconds > 0) _until[g.Who] = world.Tick + (long)MathF.Ceiling(g.Seconds / Math.Max(world.TickSeconds, 1e-4f));
+            else _until.Remove(g.Who);
+        }
+        if (_until.Count == 0) return;
+        List<CharacterId>? done = null;
+        foreach (var (id, until) in _until)
+            if (world.Tick > until) (done ??= new()).Add(id);
+        if (done is not null) foreach (var id in done) _until.Remove(id);
+    }
+
+    public void Act(World world, Partition part, EffectBuffer effects)
+    {
+        if (_until.Count == 0) return;
+        var table = world.Characters;
+        foreach (var id in _until.Keys)
+        {
+            if (!table.TryResolveNext(id, out int slot) || slot < part.Start || slot >= part.End) continue;
+            if (table.Cold(slot) is not { } cold || cold.InCombat || cold.DrawnWeapon != WeaponKinds.None) continue;
+            if (cold.Fighter is not { IsAnimal: false, Unarmed: false, Weapon: { } weapon }) continue;
+            if (cold.Medical is not { Incapacitated: false } || !cold.CarriedBy.IsNone || cold.InSomething != Meitou.Simulation.Locks.HeldState.None) continue;
+            if (cold.WaterState == 3) continue;
+            if ((CharacterTask)table.Next[slot].Task is not (CharacterTask.Idle or CharacterTask.GoTo or CharacterTask.Follow or CharacterTask.Attack)) continue;
+            // as the game's own CombatSystem.MeleeDrawn
+            var kind = HandHold.OfCategory(weapon.Data.AnimationCategory).Weapon;
+            cold.DrawnWeapon = kind == WeaponKinds.OneHanded ? kind | WeaponKinds.MeleeMark : kind;
+        }
     }
 }
