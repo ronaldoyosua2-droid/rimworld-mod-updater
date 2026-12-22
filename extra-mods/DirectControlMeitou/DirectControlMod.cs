@@ -2,6 +2,7 @@
 // dodge, squad follow. Written for MeitouClient v0.28.1 (udarmolota/MeitouClient, branch android). Not a copy of the RE_Kenshi plugin: a new mod
 // on Meitou's code-mod API.
 using System;
+using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -17,8 +18,10 @@ using Meitou.Modding;
 using Meitou.Simulation;
 using Meitou.Simulation.Carrying;
 using Meitou.Simulation.Combat;
+using Meitou.Simulation.Dialogue;
 using Meitou.Simulation.Items;
 using Meitou.Simulation.Player;
+using Meitou.Simulation.Trading;
 using CharacterTask = Meitou.Simulation.Movement.CharacterTask;
 
 namespace DirectControlMeitou;
@@ -29,7 +32,7 @@ public enum CameraStyle { Cursor, Free }
 /// <summary>The mod's settings (Settings → Mods → Direct Control).</summary>
 public sealed class DcSettings
 {
-    [Setting("Third person camera", Hint = "Cursor: the game's camera, clicks work. Free: the mouse turns the camera, aim with the dot in the middle, hold Alt for the pointer")]
+    [Setting("Third person camera", Hint = "Cursor: the game's camera, clicks work. Free: the mouse turns the camera, aim with the dot in the middle, hold Alt for the pointer (it also shows while a menu or window is open)")]
     public CameraStyle CameraMode { get; set; } = CameraStyle.Cursor;
 
     [Setting("Free camera: Alt switches the pointer", Hint = "off: hold Alt for the pointer; on: tap Alt to switch it on and off")]
@@ -135,14 +138,17 @@ public sealed class DirectControlMod : IMod
     bool _waitSwing;
     CharacterId? _forcedTarget;   // an attack aimed with the free camera's dot
     // the free camera's aim dot
-    enum AimKind { None, Attack, Loot, Open, Take }
+    enum AimKind { None, Attack, Loot, Open, Take, Talk }
     AimKind _aimKind;
     CharacterId _aimChar;
     string _aimFixture = "";
     int _aimItem;
     string _aimLabel = "";
     volatile bool _useAsked;
-    bool _useFree, _lastUseFree, _altCursor, _altWas, _leftHeld, _windowBroken;
+    bool _aimTrades;   // the one to talk to has nothing to say but trades
+    volatile int _weaponAsked;   // 1 = swap, 2 = the back weapon, 3 = the belt weapon
+    bool _useFree, _lastUseFree, _altCursor, _altWas, _leftHeld, _uiOpen, _clickHeld;
+    readonly Overlay _aimWindow = new("aim"), _skipWindow = new("skip");
     List<CharacterId> _followers = new();
     // the floor the controlled character was last seen on, and the one it may be changing to
     int? _floorSeen, _floorNext;
@@ -150,7 +156,7 @@ public sealed class DirectControlMod : IMod
     // the time skip
     enum SkipKind { None, Hours, Morning }
     volatile int _skipAsked;
-    bool _skipping, _skipWindowBroken;
+    bool _skipping;
     double _skipStart, _skipUntil, _skipSpeed, _skipBack, _skipRealStart;
     long _skipEpoch;
     string _skipLabel = " ";
@@ -171,7 +177,10 @@ public sealed class DirectControlMod : IMod
         c.AddKeyAction("attack", "Direct Control: attack", _ => _attackAsked = true, Binding.Of(Key.U));
         _blockKey = c.AddKeyAction("block", "Direct Control: block / perfect block", _ => _blockPressed = true, Binding.Of(Key.G));
         c.AddKeyAction("dodge", "Direct Control: dodge", _ => _dodgeAsked = true, Binding.Of(Key.Z));
-        c.AddKeyAction("interact", "Direct Control: loot / open / take (aim dot)", _ => _useAsked = true, Binding.Of(Key.N));
+        c.AddKeyAction("interact", "Direct Control: loot / open / take / talk", _ => _useAsked = true, Binding.Of(Key.N));
+        c.AddKeyAction("weapon", "Direct Control: swap back / belt weapon", _ => _weaponAsked = 1, Binding.Of(Key.Apostrophe));
+        c.AddKeyAction("weapon-back", "Direct Control: use the back weapon (big)", _ => _weaponAsked = 2);
+        c.AddKeyAction("weapon-belt", "Direct Control: use the belt weapon (small)", _ => _weaponAsked = 3);
         c.AddKeyAction("skip", "Skip time: some hours (again: stop)", _ => _skipAsked = (int)SkipKind.Hours, Binding.Of(Key.Slash));
         c.AddKeyAction("morning", "Skip time: until morning (again: stop)", _ => _skipAsked = (int)SkipKind.Morning, Binding.Of(Key.Backslash));
         c.AddWindow("aim", MyGuiReader.ParseLayout(AimLayout), BindAim);
@@ -180,7 +189,7 @@ public sealed class DirectControlMod : IMod
         c.AddSystem("draw", _ => new DrawSystem(), SystemAnchor.AfterPart(StandardParts.Combat));
         c.AddCombatMove((world, id, tick) => _guard?.AirMove(world, id, tick));
         c.AddFrame(Frame);
-        c.Log("0.3.4 loaded: V on/off, X view, move keys walk, U attack, G block / perfect block, Z dodge, N loot / open / take, Alt pointer (free camera), / skip hours, \\ skip to morning");
+        c.Log("0.3.5 loaded: V on/off, X view, move keys walk, U attack, G block / perfect block, Z dodge, N loot / open / take / talk, ' swap weapon, Alt pointer (free camera), / skip hours, \\ skip to morning");
     }
 
     // ------------------------------------------------------------------ the frame
@@ -204,7 +213,7 @@ public sealed class DirectControlMod : IMod
             _viewAsked = false;
             if (_on) { _firstPerson = !_firstPerson; Notice(f, _firstPerson ? "first person" : "third person"); }
         }
-        if (!_on) { _attackAsked = _dodgeAsked = _blockPressed = false; return; }
+        if (!_on) { _attackAsked = _dodgeAsked = _blockPressed = _useAsked = false; _weaponAsked = 0; return; }
 
         // only a character of the player's, picked by the player: inspecting someone else changes nothing
         if (PickControlled(f) is not { } who) { TurnOff(f, rig, "off (select one of your characters)"); return; }
@@ -229,7 +238,14 @@ public sealed class DirectControlMod : IMod
         if (_s.AltToggles) { if (alt && !_altWas) _altCursor = !_altCursor; }
         else _altCursor = alt;
         _altWas = alt;
-        _useFree = _firstPerson || _s.CameraMode == CameraStyle.Free && !_altCursor;
+        // a menu, an inventory, a conversation: the pointer comes back by itself
+        bool ui = UiOpen(f, session);
+        if (ui != _uiOpen)
+        {
+            _uiOpen = ui;
+            _c.Log(ui ? "window open: pointer (" + string.Join(", ", f.OpenScreens) + ")" : "windows closed");
+        }
+        _useFree = !ui && (_firstPerson || _s.CameraMode == CameraStyle.Free && !_altCursor);
         if (_useFree != _lastUseFree) { _placed = false; _lastUseFree = _useFree; }
 
         FollowFloor(f, now);
@@ -238,22 +254,26 @@ public sealed class DirectControlMod : IMod
         bool aiming = _useFree && rig.IsFree;
         if (aiming) Aim(f, now); else _aimKind = AimKind.None;
         SyncAimWindow(aiming);
+        ClickLog(f);
 
         // down, knocked out, carried: hands off, so it gets up as the game has it
         if (now.Down)
         {
             StopMoving(f, send: false);
             _useAsked = false;
+            _weaponAsked = 0;
             return;
         }
 
         Defend(f, who);
+        if (_weaponAsked != 0) { Send(f, who, GuardCommand.Weapon, true, _weaponAsked); _weaponAsked = 0; }
         Use(f, who, aiming);
         Attack(f, who, now);
         SwingLog(f, now);
         Follow(f, who);
         if (!f.Paused) Steer(f, session, who, now.Position);
         if (_guard?.TakePerfect(who) == true) Notice(f, "PERFECT block");
+        while (_guard?.TakeNote() is { } note) Notice(f, note);
     }
 
     CharacterId? PickControlled(ModFrame f)
@@ -357,7 +377,7 @@ public sealed class DirectControlMod : IMod
         if (!_followSet) { _follow = pos; _followSet = true; }
         _follow = Vector3.Lerp(_follow, pos, k);
 
-        if (_firstPerson) PlaceFirstPerson(rig, _follow);
+        if (_firstPerson && _useFree) PlaceFirstPerson(rig, _follow);
         else if (_useFree) PlaceFreeThird(rig, _follow);
         else PlaceThirdPerson(rig, _follow);
         CameraLog(rig, pos, t);
@@ -535,8 +555,8 @@ public sealed class DirectControlMod : IMod
         bool turned = !_moving || Vector2.Dot(dir, _lastDir) < 0.94f;   // about 20 degrees
         if (!turned && t - _lastOrder < 1.0 / Math.Max(1, _s.OrdersPerSecond)) return;
 
-        var target = at + new Vector3(dir.X, 0, dir.Y) * _s.StepAhead;
-        _c.Enqueue(new MoveOrder(new List<CharacterId> { id }, target) { Tick = f.Tick });
+        // the point ahead is found in the world, along the floor or stairs the character stands on (GuardSystem.Ahead)
+        _c.Enqueue(new SteerCommand(id, dir, _s.StepAhead) { Tick = f.Tick });
         _lastOrder = t;
         _lastDir = dir;
         _moving = true;
@@ -690,6 +710,7 @@ public sealed class DirectControlMod : IMod
             AimKind.Loot => "1 0.85 0.3",
             AimKind.Open => "0.45 1 0.45",
             AimKind.Take => "0.6 0.85 1",
+            AimKind.Talk => "1 0.8 0.35",
             _ => "1 1 1",
         };
         b.Text["dcCross"] = _aimKind == AimKind.None ? "+" : "( + )";
@@ -699,20 +720,101 @@ public sealed class DirectControlMod : IMod
         b.Properties["dcLabel"] = new Dictionary<string, string> { ["TextColour"] = colour };
     }
 
-    void SyncAimWindow(bool want)
+    void SyncAimWindow(bool want) => Sync(_aimWindow, want);
+
+    /// <summary>One of the mod's lines over the game: a window only because that is what a mod can draw text with.</summary>
+    sealed class Overlay
     {
-        if (_windowBroken) return;
+        public Overlay(string id) => Id = id;
+        public readonly string Id;
+        public bool Shown, Panel, Broken;
+        public double Quiet;   // not opened again before this time
+    }
+
+    /// <summary>
+    /// Opens or closes an overlay. A plain window is what Esc closes first, so up to 0.3.4 Esc closed the aim dot, which came right back, and the
+    /// game menu never opened: the overlay is made a HUD panel, which Esc passes over. Should that fail, it stays away for a few seconds after an
+    /// Esc, so the next one reaches the menu.
+    /// </summary>
+    void Sync(Overlay o, bool want)
+    {
+        if (o.Broken) return;
         try
         {
-            bool open = _c.Interface.IsWindowOpen("aim");
-            if (want && !open) _c.Interface.OpenWindow("aim");
-            else if (!want && open) _c.Interface.CloseWindow("aim");
+            double t = _clock.Elapsed.TotalSeconds;
+            bool open = _c.Interface.IsWindowOpen(o.Id);
+            if (o.Shown && want && !open && !o.Panel) o.Quiet = t + 4;
+            if (want && !open && t >= o.Quiet)
+            {
+                _c.Interface.OpenWindow(o.Id);
+                if (!o.Panel && MakePanel(o.Id))
+                {
+                    // opened again, so that it goes to the bottom, where the panels are
+                    o.Panel = true;
+                    _c.Interface.CloseWindow(o.Id);
+                    _c.Interface.OpenWindow(o.Id);
+                }
+            }
+            else if (!want && open) _c.Interface.CloseWindow(o.Id);
+            o.Shown = want && _c.Interface.IsWindowOpen(o.Id);
         }
         catch (Exception e)
         {
-            _windowBroken = true;
-            _c.Log("aim dot unavailable: " + e.Message);
+            o.Broken = true;
+            _c.Log($"line '{o.Id}' unavailable: {e.Message}");
         }
+    }
+
+    /// <summary>Marks one of the mod's registered windows as a HUD panel (MyGuiScreenHost's Panel, which mods can't ask for); false when it can't.</summary>
+    bool MakePanel(string id)
+    {
+        try
+        {
+            const BindingFlags any = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            static object? Member(object? on, string name) => on is null ? null
+                : on.GetType().GetField(name, any)?.GetValue(on) ?? on.GetType().GetProperty(name, any)?.GetValue(on);
+            var screens = Member(Member(Member(_host, "Player"), "FaithfulScreens"), "_screens") as IDictionary;
+            var screen = screens?["mod:direct-control-meitou:" + id];
+            var field = screen?.GetType().GetField("<Panel>k__BackingField", any);
+            if (field is null) { _c.Log($"line '{id}': no panel, Esc may need two presses"); return false; }
+            field.SetValue(screen, true);
+            return true;
+        }
+        catch (Exception e)
+        {
+            _c.Log($"line '{id}': no panel, Esc may need two presses ({e.Message})");
+            return false;
+        }
+    }
+
+    // the game's screens that are worked with the pointer
+    static readonly HashSet<string> PointerScreens = new()
+    {
+        "inventory", "stats", "overview", "menu", "title", "new-game", "save", "load", "import", "message", "bag", "loot", "loot-bag", "limbs",
+        "trader", "building", "bench", "storage", "building-own", "bench-own", "storage-own", "build", "editor", "dialogue", "file", "prospect",
+        "tutorials", "leveleditor", "character-trade",
+    };
+
+    /// <summary>Whether something is open that needs the pointer: one of the game's windows, or anything that pauses the game (the menu, settings).</summary>
+    static bool UiOpen(ModFrame f, ClientSession session)
+    {
+        if (session.Simulation.RequestedPause) return true;
+        foreach (string id in f.OpenScreens)
+            if (PointerScreens.Contains(id)) return true;
+        return false;
+    }
+
+    /// <summary>A click with the Alt pointer: what the game had under it, for the bug report (a click meant for a person that hit the ground).</summary>
+    void ClickLog(ModFrame f)
+    {
+        bool right = f.Held(MouseButton.Right);
+        if (right && !_clickHeld && _altCursor)
+        {
+            var on = f.Hovered is { } h ? Find(f.Snapshot, h) : null;
+            _c.Log($"click: right with Alt at {f.Pointer.X:0},{f.Pointer.Y:0} of {f.ScreenSize.X:0}x{f.ScreenSize.Y:0}, on "
+                + (on is null ? "nobody" : $"{on.Name} (can talk {on.CanTalk}, hostile {on.HostileToPlayer})"));
+        }
+        _clickHeld = right;
     }
 
     /// <summary>What the dot in the middle of the screen is on: an enemy, a body to loot, a container, an item on the ground (nearest along the view).</summary>
@@ -728,12 +830,27 @@ public sealed class DirectControlMod : IMod
         {
             if (c.Id == me.Id || c.IsPlayer) continue;
             bool enemy = Enemy(f, c), body = c.Down;
-            if (!enemy && !body) continue;
-            if (Vector3.Distance(c.Position, me.Position) > (enemy ? _s.TargetRange : _s.InteractRange)) continue;
+            // someone peaceful on their feet may have something to say (never a hostile one: the game turns that talk into an attack)
+            bool person = !body && !c.Animal && !c.HostileToPlayer && !c.FightsPlayer;
+            if (!enemy && !body && !person) continue;
+            if (Vector3.Distance(c.Position, me.Position) > (enemy || person ? _s.TargetRange : _s.InteractRange)) continue;
             float score = AimScore(o, d, c.Position + new Vector3(0, body ? 3 : 9, 0), 7);
             if (score < 0 || score >= best) continue;
             best = score;
             _aimChar = c.Id;
+            if (person)
+            {
+                // the world is asked whether they talk (GuardSystem.AskTalk); the answer is here a moment later
+                bool talks = _guard?.Talks(c.Id) == true;
+                _guard?.AskTalk(me.Id, c.Id);
+                if (talks || c.IsTrader || !enemy)
+                {
+                    _aimKind = talks || c.IsTrader ? AimKind.Talk : AimKind.None;
+                    _aimTrades = !talks;
+                    _aimLabel = $"{(talks ? "TALK" : "TRADE")}  {c.Name}   [N]";
+                    continue;
+                }
+            }
             _aimKind = enemy ? AimKind.Attack : AimKind.Loot;
             _aimLabel = enemy ? $"ATTACK  {c.Name}   [U]"
                 : c.NoLootGuilt ? $"SEARCH  {c.Name}   [N]" : $"SCAVENGE  {c.Name}  (theft)   [N]";
@@ -808,6 +925,12 @@ public sealed class DirectControlMod : IMod
                 _c.Enqueue(new PickUpItemOrder(me, _aimItem) { Tick = f.Tick });
                 Notice(f, "take");
                 _c.Log("take: item " + _aimItem);
+                break;
+            case AimKind.Talk:
+                _c.Enqueue(_aimTrades ? new OpenTrade(who, _aimChar) { Tick = f.Tick } : new TalkOrder(who, _aimChar) { Tick = f.Tick });
+                _moving = false;   // a stop for the move keys must not end the walk there
+                Notice(f, (_aimTrades ? "trade > " : "talk > ") + Name(f, _aimChar));
+                _c.Log((_aimTrades ? "trade: " : "talk: ") + Name(f, _aimChar));
                 break;
             default:
                 if (click) _attackAsked = true;   // a click on nothing: an attack as U (the nearest enemy in front, or a swing at the air)
@@ -1048,21 +1171,7 @@ public sealed class DirectControlMod : IMod
 
     void SkipNotice(ModFrame f, string text, bool error = false) => f.Notify(text, error);   // always shown: the player asked for the skip
 
-    void SyncSkipWindow(bool want)
-    {
-        if (_skipWindowBroken) return;
-        try
-        {
-            bool open = _c.Interface.IsWindowOpen("skip");
-            if (want && !open) _c.Interface.OpenWindow("skip");
-            else if (!want && open) _c.Interface.CloseWindow("skip");
-        }
-        catch (Exception e)
-        {
-            _skipWindowBroken = true;
-            _c.Log("skip line unavailable: " + e.Message);
-        }
-    }
+    void SyncSkipWindow(bool want) => Sync(_skipWindow, want);
 
     // ------------------------------------------------------------------ helpers
 
@@ -1130,13 +1239,16 @@ public sealed class DirectControlMod : IMod
 /// <summary>
 /// The controlled character's defence and air swings: <see cref="Manual"/> on/off (Seconds 1 = Hard), block <see cref="Hold"/> held/released,
 /// a block tap (<see cref="Perfect"/>, a window of Seconds), <see cref="Dodge"/> pressed (a window of Seconds), an <see cref="AirSwing"/>, the
-/// weapon drawn for Seconds or let go (<see cref="Draw"/>, <see cref="DrawSystem"/>). Queued
+/// weapon drawn for Seconds or let go (<see cref="Draw"/>, <see cref="DrawSystem"/>), the other weapon (<see cref="Weapon"/>, Seconds 1 = swap, 2 = back, 3 = belt). Queued
 /// by the frame, handled by <see cref="GuardSystem"/> at the next tick.
 /// </summary>
 public sealed record GuardCommand(CharacterId Who, int Kind, bool Flag, float Seconds) : SimCommand
 {
-    public const int Manual = 0, Hold = 1, Dodge = 2, Perfect = 3, AirSwing = 4, Draw = 5;
+    public const int Manual = 0, Hold = 1, Dodge = 2, Perfect = 3, AirSwing = 4, Draw = 5, Weapon = 6;
 }
+
+/// <summary>The move keys: walk <paramref name="Ahead"/> units along <paramref name="Dir"/> (X, Z) from where the character stands.</summary>
+public sealed record SteerCommand(CharacterId Who, Vector2 Dir, float Ahead) : SimCommand;
 
 /// <summary>
 /// Decides the controlled character's defence against each blow (MeitouClient's defence filter). Assist: the game's own defence, a perfect
@@ -1177,8 +1289,14 @@ sealed class GuardSystem : ITickSystem, ICombatDefenceFilter
                 if (system is CombatSystem combat) { _combat = combat; _techniques = combat.Techniques; break; }
             Log(_techniques is null ? "guard: no combat system found" : $"guard: ready, {_techniques.Count} techniques");
         }
+        SteerCommand? steer = null;
         foreach (var command in commands)
         {
+            if (command is SteerCommand asked) { steer = asked; continue; }
+            // the keys let go in the same tick: the walk must not start after the stop
+            if (command is StopCommand stop && steer is not null)
+                foreach (var id in stop.Characters)
+                    if (id == steer.Who) { steer = null; break; }
             if (command is not GuardCommand g) continue;
             long Window(float seconds) => world.Tick + (long)MathF.Ceiling(seconds / Math.Max(world.TickSeconds, 1e-4f));
             switch (g.Kind)
@@ -1197,6 +1315,9 @@ sealed class GuardSystem : ITickSystem, ICombatDefenceFilter
                 case GuardCommand.Dodge:
                     if (_guards.TryGetValue(g.Who, out var dodging)) dodging.DodgeUntil = Window(g.Seconds);
                     break;
+                case GuardCommand.Weapon:
+                    ChangeWeapon(world, g.Who, (int)g.Seconds);
+                    break;
                 case GuardCommand.AirSwing:
                     var kind = WeaponOf(world, g.Who);
                     int tech = AirTechnique(g.Who, kind);
@@ -1212,6 +1333,9 @@ sealed class GuardSystem : ITickSystem, ICombatDefenceFilter
                     break;
             }
         }
+        if (steer is not null) Walk(world, steer);
+        CheckWeapon(world);
+        AnswerTalk(world);
         // drop finished swings
         if (_swings.Count > 0)
         {
@@ -1220,6 +1344,179 @@ sealed class GuardSystem : ITickSystem, ICombatDefenceFilter
                 if (world.Tick > s.End) (done ??= new()).Add(id);
             if (done is not null) foreach (var id in done) _swings.Remove(id);
         }
+    }
+
+    // ---- walking
+
+    const float Stride = 2.5f, StrideRise = 6.5f;   // how the surface ahead is felt out: steep stairs climb about as much as they go forward
+    long _stairLogAt;
+
+    /// <summary>Turns the move keys into the game's move order, its point on the surface ahead.</summary>
+    void Walk(World world, SteerCommand steer)
+    {
+        if (!world.Characters.TryResolveNext(steer.Who, out int slot)) return;
+        var at = world.Characters.Previous[slot].Position;
+        var point = Ahead(world.Walkability, at, steer.Dir, steer.Ahead);
+        world.Defer(new MoveOrder(new List<CharacterId> { steer.Who }, point) { Tick = world.Tick + 1 });
+        if (MathF.Abs(point.Y - at.Y) > 3 && world.Tick >= _stairLogAt)
+        {
+            _stairLogAt = world.Tick + 30;
+            Log($"steps: from {at.X:0},{at.Y:0},{at.Z:0} to {point.X:0},{point.Y:0},{point.Z:0}");
+        }
+    }
+
+    /// <summary>
+    /// The point the keys walk to. Up to 0.3.4 it was at the character's own height, so on stairs it lay under (or over) the steps, on another
+    /// floor, and the game walked there or nowhere. Now the surface is followed step by step; where it climbs or drops, the point is on it, and
+    /// a direction that soon leaves the stairs is turned a little to stay on them. On the level it is the point straight ahead, as before, so the
+    /// game's path still goes round furniture.
+    /// </summary>
+    static Vector3 Ahead(IWalkability ground, Vector3 at, Vector2 dir, float reach)
+    {
+        var (length, end) = Feel(ground, at, dir, reach);
+        bool Slopes(Vector3 p) => MathF.Abs(p.Y - at.Y) > 3;
+        float enough = MathF.Min(10, reach * 0.8f);
+        if (length < enough)
+            foreach (float degrees in (ReadOnlySpan<float>)[15, -15, 30, -30, 45, -45])
+            {
+                float a = degrees * MathF.PI / 180, cos = MathF.Cos(a), sin = MathF.Sin(a);
+                var turned = new Vector2(dir.X * cos - dir.Y * sin, dir.X * sin + dir.Y * cos);
+                var (far, there) = Feel(ground, at, turned, reach);
+                if (far >= enough && Slopes(there)) return there;
+            }
+        return Slopes(end) && length >= Stride * 2 ? end : at + new Vector3(dir.X, 0, dir.Y) * reach;
+    }
+
+    /// <summary>How far the surface runs on from a point along a direction without a gap or a jump in height, and where that ends.</summary>
+    static (float Length, Vector3 End) Feel(IWalkability ground, Vector3 at, Vector2 dir, float reach)
+    {
+        var last = at;
+        float length = 0;
+        int missed = 0;
+        for (float d = Stride; d <= reach + 0.01f; d += Stride)
+        {
+            float x = at.X + dir.X * d, z = at.Z + dir.Y * d;
+            // one stride may miss (a seam in the mesh), and then the next has twice the height to make
+            if (ground.TryStand(x, z, last.Y, out float y) && MathF.Abs(y - last.Y) <= StrideRise * (missed + 1))
+            {
+                last = new Vector3(x, y, z);
+                length = d;
+                missed = 0;
+            }
+            else if (++missed > 1) break;
+        }
+        return (length, last);
+    }
+
+    // ---- talking
+
+    readonly object _talkGate = new();
+    CharacterId _talkBy, _talkTo;
+    bool _talkAsked, _talkKnown, _talkYes;
+    DialogueSystem? _dialogue;
+
+    /// <summary>Asks whether <paramref name="to"/> has something to say to <paramref name="by"/> (host thread).</summary>
+    public void AskTalk(CharacterId by, CharacterId to)
+    {
+        lock (_talkGate)
+        {
+            if (_talkBy != by || _talkTo != to) { (_talkBy, _talkTo) = (by, to); _talkKnown = _talkYes = false; }
+            _talkAsked = true;
+        }
+    }
+
+    /// <summary>The answer about <paramref name="to"/>, null while there is none (host thread).</summary>
+    public bool? Talks(CharacterId to)
+    {
+        lock (_talkGate) return _talkKnown && _talkTo == to ? _talkYes : null;
+    }
+
+    void AnswerTalk(World world)
+    {
+        CharacterId by, to;
+        lock (_talkGate)
+        {
+            // a new question at once, the same one again a few times a second
+            if (!_talkAsked || _talkKnown && world.Tick % 10 != 0) return;
+            _talkAsked = false;
+            (by, to) = (_talkBy, _talkTo);
+        }
+        _dialogue ??= world.SystemOf<DialogueSystem>();
+        bool yes = _dialogue is not null && world.Characters.TryResolveNext(to, out int slot) && _dialogue.CanTalk(world, slot, by);
+        lock (_talkGate)
+            if (_talkTo == to && _talkBy == by) (_talkKnown, _talkYes) = (true, yes);
+    }
+
+    // ---- weapons
+
+    readonly ConcurrentQueue<string> _notes = new();
+    readonly Dictionary<CharacterId, string> _stowed = new();   // the record of the back weapon put away last
+    (CharacterId Who, long At, bool Stow, string Name)? _changing;
+
+    /// <summary>A line for the player, or null (host thread).</summary>
+    public string? TakeNote() => _notes.TryDequeue(out var note) ? note : null;
+
+    /// <summary>
+    /// The game fights with the back weapon as long as there is one, so the belt weapon is used by putting the back one into the inventory, and
+    /// the other way round: both as a right click in the inventory window does it (<see cref="QuickMoveItem"/>).
+    /// </summary>
+    void ChangeWeapon(World world, CharacterId who, int ask)
+    {
+        var table = world.Characters;
+        if (_changing is not null || !table.TryResolveNext(who, out int slot) || table.Cold(slot) is not { Inventory: { } bag }) return;
+        ItemInstance? back = null, belt = null, kept = null;
+        int backAt = -1, keptAt = -1, index = -1;
+        _stowed.TryGetValue(who, out var last);
+        foreach (var item in bag.All())
+        {
+            index++;
+            if (item.AttachSlot != (int)Meitou.Data.Characters.AttachSlot.Weapon) continue;
+            if (item.Section == "back") { if (back is null) (back, backAt) = (item, index); }
+            else if (item.Section == "hip") belt ??= item;
+            else if (item.Section is "main" or "backpack_content")
+            {
+                // the one put away before, else the biggest
+                bool better = kept is null || item.Record == last && kept.Record != last
+                    || (item.Record == last) == (kept.Record == last) && item.Width * item.Height > kept.Width * kept.Height;
+                if (better) (kept, keptAt) = (item, index);
+            }
+        }
+        bool toBelt = ask == 3 || ask == 1 && back is not null;
+        if (toBelt)
+        {
+            if (belt is null) { Say("no weapon on the belt"); return; }
+            if (back is null) { Say("already using " + belt.Name); return; }
+            _stowed[who] = back.Record;
+            Move(back, backAt, belt.Name);
+        }
+        else
+        {
+            if (back is not null) { Say("already using " + back.Name); return; }
+            if (kept is null) { Say("no other weapon in the inventory"); return; }
+            Move(kept, keptAt, kept.Name);
+        }
+
+        void Say(string text) { _notes.Enqueue(text); Log("weapon: " + text); }
+        void Move(ItemInstance item, int at, string then)
+        {
+            var token = new InventoryItemToken(at, item.Record, item.Section, item.X, item.Y, item.Quantity, item.Quality) { ModTag = item.ModTag, Tags = item.Tags };
+            world.Defer(new QuickMoveItem(who, token, false, true) { Tick = world.Tick + 1 });
+            _changing = (who, world.Tick + 3, toBelt, then);
+        }
+    }
+
+    /// <summary>Whether the change went through, a moment after it was asked.</summary>
+    void CheckWeapon(World world)
+    {
+        if (_changing is not { } c || world.Tick < c.At) return;
+        _changing = null;
+        if (!world.Characters.TryResolveNext(c.Who, out int slot) || world.Characters.Cold(slot) is not { Inventory: { } bag }) return;
+        bool onBack = false;
+        foreach (var item in bag.Items)
+            if (item.Section == "back" && item.AttachSlot == (int)Meitou.Data.Characters.AttachSlot.Weapon) onBack = true;
+        string text = onBack != c.Stow ? "weapon > " + c.Name : c.Stow ? "no room in the inventory for the back weapon" : "that weapon doesn't fit on the back";
+        _notes.Enqueue(text);
+        Log("weapon: " + text);
     }
 
     public bool TakePerfect(CharacterId who)
