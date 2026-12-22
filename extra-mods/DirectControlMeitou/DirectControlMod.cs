@@ -19,6 +19,7 @@ using Meitou.Simulation.Carrying;
 using Meitou.Simulation.Combat;
 using Meitou.Simulation.Items;
 using Meitou.Simulation.Player;
+using CharacterTask = Meitou.Simulation.Movement.CharacterTask;
 
 namespace DirectControlMeitou;
 
