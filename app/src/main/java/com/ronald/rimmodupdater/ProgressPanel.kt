@@ -514,20 +514,20 @@ class ProgressPanel(private val ctx: Context) {
                 val start = sb.length
                 when (state) {
                     ItemState.DONE -> {
-                        sb.append("✓ $name")
+                        sb.append("✓\u00A0$name")
                         sb.setSpan(ForegroundColorSpan(okGreen), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                         sb.setSpan(StyleSpan(Typeface.BOLD), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     }
                     ItemState.CURRENT -> {
-                        sb.append("● $name")
+                        sb.append("●\u00A0$name")
                         sb.setSpan(ForegroundColorSpan(cText), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                         sb.setSpan(StyleSpan(Typeface.BOLD), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     }
                     ItemState.FAILED -> {
-                        sb.append("✗ $name")
+                        sb.append("✗\u00A0$name")
                         sb.setSpan(ForegroundColorSpan(failRed), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     }
-                    ItemState.PENDING -> sb.append("○ $name")
+                    ItemState.PENDING -> sb.append("○\u00A0$name")
                 }
             }
             listView.text = sb
