@@ -492,6 +492,8 @@ class MainActivity : AppCompatActivity() {
 
         panel = ProgressPanel(this)
         panel.island.onOpen = { headerFold.fold = it }
+        // kapsul tetap di puncak layar, di atas header yang sedang melipat / membuka
+        headerFold.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ -> panel.island.translationY = (top - bottom).toFloat() }
         panel.onLog = { showLogDialog() }
         content.addView(panel.island, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             topMargin = px(4)
