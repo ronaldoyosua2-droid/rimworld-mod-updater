@@ -22,7 +22,7 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Kartu progres gaya Kuitansi + panel terminal hijau.
+ * Kotak proses ala Dynamic Island ([IslandView]): kapsul kecil + detail (angka, terminal hijau, daftar mod).
  * Semua fungsi aman dipanggil dari thread mana pun; tampilan diperbarui paling cepat tiap ~80 ms.
  */
 class ProgressPanel(private val ctx: Context) {
@@ -99,21 +99,30 @@ class ProgressPanel(private val ctx: Context) {
     @Volatile private var dirty = false
     @Volatile private var scheduled = false
 
-    // --- bingkai kartu yang berdenyut selama proses berjalan
-    private val cardBg = GradientDrawable().apply {
-        setColor(Color.parseColor("#06110B"))
-        setStroke((1 * density).toInt(), Color.parseColor("#0F3D24"))
-        cornerRadius = 8 * density
-    }
+    /** Jumlah kegagalan yang tidak tercatat di [items]; aborted = proses berhenti di tengah. */
+    @Volatile private var fails = 0
+    @Volatile private var aborted = false
+    private val failedCount get() = fails + items.count { it.second == ItemState.FAILED }
+    private val trouble get() = aborted || failedCount > 0
+
+    /** Tombol LOG di dalam kotak. */
+    var onLog: () -> Unit = {}
+
+    private fun toggle() = island.toggle()
+
+    // --- bingkai yang berdenyut selama proses berjalan (merah kalau ada yang gagal)
     private var pulse: android.animation.ValueAnimator? = null
+    private val argb = android.animation.ArgbEvaluator()
 
     private fun startPulse() {
         pulse?.cancel()
-        pulse = android.animation.ValueAnimator.ofArgb(Color.parseColor("#0F3D24"), Color.parseColor("#39FF88")).apply {
+        pulse = android.animation.ValueAnimator.ofFloat(0.25f, 1f).apply {
             duration = 900
             repeatCount = android.animation.ValueAnimator.INFINITE
             repeatMode = android.animation.ValueAnimator.REVERSE
-            addUpdateListener { cardBg.setStroke((1 * density).toInt(), it.animatedValue as Int) }
+            addUpdateListener {
+                island.border = argb.evaluate(it.animatedValue as Float, Color.parseColor("#0F3D24"), if (trouble) failRed else okGreen) as Int
+            }
             start()
         }
     }
@@ -121,14 +130,15 @@ class ProgressPanel(private val ctx: Context) {
     private fun stopPulse() {
         pulse?.cancel()
         pulse = null
-        cardBg.setStroke((1 * density).toInt(), Color.parseColor("#39FF88"))
+        island.border = if (trouble) failRed else okGreen
     }
 
     // --- views
-    val view: LinearLayout
+    val island: IslandView
+    private val view: LinearLayout   // detail di bawah kapsul
+    private val ring = RingView(ctx)
     private val captionView: TextView
     private val titleView: TextView
-    private val badgeView: TextView
     private val pctView: TextView
     private val statValues = mutableListOf<TextView>()
     private val statLabels = mutableListOf<TextView>()
@@ -140,60 +150,61 @@ class ProgressPanel(private val ctx: Context) {
     private val listView: TextView
 
     init {
-        view = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(px(14), px(12), px(14), px(12))
-            background = cardBg
-            visibility = View.GONE
-        }
-        captionView = TextView(ctx).apply {
-            textSize = 10.5f
-            letterSpacing = 0.06f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(cMuted)
-        }
-        view.addView(captionView)
-
+        // --- kapsul: cincin, nama mod, keterangan, garis progres
         titleView = TextView(ctx).apply {
-            textSize = 17f
+            textSize = 15f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(cText)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        badgeView = TextView(ctx).apply {
-            textSize = 10.5f
-            letterSpacing = 0.04f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.parseColor("#39FF88"))
-            setPadding(px(8), px(2), px(8), px(2))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0F3D24"))
-                cornerRadius = px(20).toFloat()
-            }
-        }
         pctView = TextView(ctx).apply {
-            textSize = 14f
+            textSize = 13.5f
             setTypeface(typeface, Typeface.BOLD)
-            setTextColor(cText)
-            gravity = Gravity.END
+            setTextColor(okGreen)
+            setPadding(px(8), 0, 0, 0)
         }
-        view.addView(LinearLayout(ctx).apply {
+        captionView = TextView(ctx).apply {
+            textSize = 10.5f
+            letterSpacing = 0.03f
+            setTextColor(cMuted)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, px(1), 0, px(5))
+        }
+        bar = LinearProgressIndicator(ctx).apply {
+            max = 1000
+            isIndeterminate = true
+            trackThickness = px(4)
+            trackCornerRadius = px(2)
+            setIndicatorColor(okGreen)
+            trackColor = Color.parseColor("#0F3D24")
+        }
+        val row = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            // judul dibatasi lebarnya supaya badge & persen tetap terlihat
-            titleView.maxWidth = (ctx.resources.displayMetrics.widthPixels * 0.55f).toInt()
-            addView(titleView)
-            addView(badgeView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginStart = px(8)
-            })
-            addView(View(ctx), LinearLayout.LayoutParams(0, 1, 1f))
-            addView(pctView, LinearLayout.LayoutParams(px(52), ViewGroup.LayoutParams.WRAP_CONTENT))
-        })
+            setPadding(px(15), px(12), px(20), px(12))
+            addView(ring, LinearLayout.LayoutParams(px(38), px(38)))
+            addView(LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(titleView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    addView(pctView)
+                })
+                addView(captionView)
+                addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = px(13) })
+        }
+        view = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(px(16), 0, px(16), px(16))
+        }
 
         val statsRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, px(10), 0, px(8))
+            setPadding(px(4), 0, 0, px(4))
         }
         repeat(4) {
             val v = TextView(ctx).apply {
@@ -219,22 +230,12 @@ class ProgressPanel(private val ctx: Context) {
         }
         view.addView(statsRow)
 
-        bar = LinearProgressIndicator(ctx).apply {
-            max = 1000
-            isIndeterminate = true
-            trackThickness = px(7)
-            trackCornerRadius = px(4)
-            setIndicatorColor(Color.parseColor("#39FF88"))
-            trackColor = Color.parseColor("#0F3D24")
-        }
-        view.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-
         detailView = TextView(ctx).apply {
             textSize = 12f
             setTextColor(cMuted)
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, px(6), 0, 0)
+            setPadding(px(4), 0, 0, 0)
         }
         view.addView(detailView)
 
@@ -271,6 +272,8 @@ class ProgressPanel(private val ctx: Context) {
             setShadowLayer(6f * density, 0f, 0f, Color.argb(90, 80, 255, 150))
             minLines = this@ProgressPanel.maxLines
             maxLines = this@ProgressPanel.maxLines
+            // penggeser baris panjang menelan ketukan, jadi teksnya sendiri yang meneruskannya
+            setOnClickListener { toggle() }
         }
         val term = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
@@ -291,16 +294,41 @@ class ProgressPanel(private val ctx: Context) {
             }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         view.addView(term, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            topMargin = px(10)
+            topMargin = px(8)
         })
 
         listView = TextView(ctx).apply {
             textSize = 12f
             setTextColor(cMuted)
             setLineSpacing(px(3).toFloat(), 1f)
-            setPadding(0, px(8), 0, 0)
         }
-        view.addView(listView)
+        val log = TextView(ctx).apply {
+            text = "LOG"
+            textSize = 11.5f
+            typeface = mono
+            gravity = Gravity.CENTER
+            setTextColor(okGreen)
+            setPadding(px(18), px(8), px(18), px(8))
+            background = GradientDrawable().apply {
+                setColor(0x1039FF88)
+                setStroke(px(1), Color.parseColor("#1F9E57"))
+                cornerRadius = px(8).toFloat()
+            }
+            setOnClickListener { onLog() }
+        }
+        view.addView(LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(px(4), px(10), 0, 0)
+            addView(listView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(log)
+        })
+
+        island = IslandView(ctx, row, view)
+        // pilihan terakhir (terbuka / kecil) diingat; bawaan terbuka
+        val prefs = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
+        island.setExpanded(!prefs.getBoolean("islandSmall", false), false)
+        island.onToggle = { open -> prefs.edit().putBoolean("islandSmall", !open).apply() }
     }
 
     // ------------------------------------------------------------------ API
@@ -314,29 +342,34 @@ class ProgressPanel(private val ctx: Context) {
         stats = emptyList()
         detail = ""
         items = emptyList()
+        fails = 0
+        aborted = false
         main.post {
             termTitle.text = "steam://depot/${SteamManager.appId}"
-            if (view.visibility != View.VISIBLE) {
-                view.visibility = View.VISIBLE
-                view.alpha = 0f
-                view.translationY = -12 * density
-                view.animate().alpha(1f).translationY(0f).setDuration(260).start()
-            }
+            ring.end = RingView.End.NONE
+            island.show()
             startPulse()
         }
         invalidate()
     }
 
-    /** Proses selesai: bingkai berhenti berdenyut (tetap terlihat sebentar). */
-    fun finish() = main.post { stopPulse() }
+    /** Proses selesai: ✓ hijau, atau ✕ merah kalau ada yang gagal / dibatalkan (tetap terlihat sebentar). */
+    fun finish() = main.post {
+        stopPulse()
+        ring.end = if (trouble) RingView.End.FAILED else RingView.End.OK
+        invalidate()
+    }
 
     fun hide() = main.post {
         stopPulse()
-        view.animate().alpha(0f).setDuration(220).withEndAction {
-            view.visibility = View.GONE
-            view.alpha = 1f
-        }.start()
+        island.hide()
     }
+
+    /** Satu mod gagal (untuk proses yang tidak memakai [items]). */
+    fun failed() { fails++; invalidate() }
+
+    /** Proses berhenti di tengah: batal, tidak bisa login, error. */
+    fun aborted() { aborted = true; invalidate() }
 
     fun caption(s: String) { caption = s; invalidate() }
     fun title(s: String) { title = s; invalidate() }
@@ -415,11 +448,25 @@ class ProgressPanel(private val ctx: Context) {
             if (detail.isNotBlank()) append("\n" + detail)
         }.trim()
         JobState.fraction = fraction
-        captionView.text = caption
-        captionView.visibility = if (caption.isBlank()) View.GONE else View.VISIBLE
         titleView.text = title
-        badgeView.text = badge
-        badgeView.visibility = if (badge.isBlank()) View.GONE else View.VISIBLE
+        // keterangan kapsul: "UPDATE · 2 OF 3 · 3.2 MB/s", ditambah jumlah yang gagal
+        val speed = stats.firstOrNull { it.first.endsWith("/s") }?.first
+        val sub = SpannableStringBuilder(listOf(caption, speed ?: badge.takeIf { !caption.endsWith(it) }.orEmpty())
+            .filter { it.isNotBlank() }.joinToString(" · "))
+        val bad = failedCount
+        if (bad > 0) {
+            if (sub.isNotEmpty()) sub.append(" · ")
+            val st = sub.length
+            sub.append(tr("$bad GAGAL", "$bad FAILED"))
+            sub.setSpan(ForegroundColorSpan(failRed), st, sub.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sub.setSpan(StyleSpan(Typeface.BOLD), st, sub.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        captionView.text = sub
+        captionView.visibility = if (sub.isEmpty()) View.GONE else View.VISIBLE
+        ring.alert = trouble
+        ring.fraction = fraction
+        bar.setIndicatorColor(if (trouble) failRed else okGreen)
+        pctView.setTextColor(if (trouble) failRed else okGreen)
 
         val f = fraction
         if (f == null) {
@@ -458,7 +505,7 @@ class ProgressPanel(private val ctx: Context) {
 
         val list = items
         if (list.isEmpty()) {
-            listView.visibility = View.GONE
+            listView.visibility = View.INVISIBLE   // tombol LOG tetap di kanan
         } else {
             listView.visibility = View.VISIBLE
             val sb = SpannableStringBuilder()
@@ -467,20 +514,20 @@ class ProgressPanel(private val ctx: Context) {
                 val start = sb.length
                 when (state) {
                     ItemState.DONE -> {
-                        sb.append("✓ $name")
+                        sb.append("✓\u00A0$name")
                         sb.setSpan(ForegroundColorSpan(okGreen), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                         sb.setSpan(StyleSpan(Typeface.BOLD), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     }
                     ItemState.CURRENT -> {
-                        sb.append("● $name")
+                        sb.append("●\u00A0$name")
                         sb.setSpan(ForegroundColorSpan(cText), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                         sb.setSpan(StyleSpan(Typeface.BOLD), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     }
                     ItemState.FAILED -> {
-                        sb.append("✗ $name")
+                        sb.append("✗\u00A0$name")
                         sb.setSpan(ForegroundColorSpan(failRed), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     }
-                    ItemState.PENDING -> sb.append("○ $name")
+                    ItemState.PENDING -> sb.append("○\u00A0$name")
                 }
             }
             listView.text = sb

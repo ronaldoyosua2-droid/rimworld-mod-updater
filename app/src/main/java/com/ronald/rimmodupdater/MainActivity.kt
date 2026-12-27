@@ -165,6 +165,7 @@ class MainActivity : AppCompatActivity() {
             j.invokeOnCompletion { e ->
                 if (e is kotlinx.coroutines.CancellationException && busy) runOnUiThread {
                     panel.log("CANCEL", tr("dibatalkan", "cancelled"), error = true)
+                    panel.aborted()
                     AppLog.i("Proses dibatalkan")
                     setBusy(false)
                     store.save(mods)
@@ -375,6 +376,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var gameList: LinearLayout
     private lateinit var drawerFooter: TextView
     private lateinit var headerReveal: ScanReveal
+    private lateinit var headerFold: FoldLayout
     private var cursorOn = true
     private var animateList = true
     private val ui = android.os.Handler(android.os.Looper.getMainLooper())
@@ -484,10 +486,16 @@ class MainActivity : AppCompatActivity() {
                 addView(row(bCheck, bAll, bLog))
             })
         }
-        content.addView(headerReveal)
+        // selama proses berjalan bagian atas ini melipat, supaya daftar mod lebih luas
+        headerFold = FoldLayout(this).apply { addView(headerReveal) }
+        content.addView(headerFold)
 
         panel = ProgressPanel(this)
-        content.addView(panel.view, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+        panel.island.onOpen = { headerFold.fold = it }
+        // kapsul tetap di puncak layar, di atas header yang sedang melipat / membuka
+        headerFold.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ -> panel.island.translationY = (top - bottom).toFloat() }
+        panel.onLog = { showLogDialog() }
+        content.addView(panel.island, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             topMargin = px(4)
             bottomMargin = px(8)
         })
@@ -767,7 +775,7 @@ class MainActivity : AppCompatActivity() {
             JobService.stop(this, if (away) "✓ " + JobState.title else null, JobState.text.lineSequence().drop(1).firstOrNull())
             JobState.onCancel = null
             // biarkan hasil akhir terlihat sebentar
-            panel.view.postDelayed({ if (!busy) panel.hide() }, 2500)
+            panel.island.postDelayed({ if (!busy) panel.hide() }, 2500)
         }
         renderList()
     }
@@ -2022,6 +2030,7 @@ class MainActivity : AppCompatActivity() {
             if (e is kotlinx.coroutines.CancellationException) throw e
             AppLog.e("REPLACE ${m.displayName} gagal", e)
             panel.log("ERR", e.message ?: e.toString(), error = true)
+            panel.aborted()
         } finally {
             setBusy(false)
         }
@@ -2099,6 +2108,7 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 AppLog.e("Gagal hapus file mod ${m.displayName}", e)
                 panel.log("FAIL", e.message ?: tr("gagal", "failed"), error = true)
+                panel.aborted()
                 toast(tr("Gagal hapus: ${e.message}", "Delete failed: ${e.message}"))
             }
             setBusy(false)
@@ -3159,12 +3169,12 @@ class MainActivity : AppCompatActivity() {
         job {
             setBusy(true, tr("Menghubungkan ke Steam…", "Connecting to Steam…"))
             panel.start("INSTALL · ${list.size} MOD", tr("Menghubungkan ke Steam…", "Connecting to Steam…"), "LOGIN")
-            if (!ensureSteam()) { setBusy(false); return@job }
+            if (!ensureSteam()) { panel.aborted(); setBusy(false); return@job }
             refreshSteamStatus()
             val root = DocumentFile.fromTreeUri(this@MainActivity, Uri.parse(rootUri))
             if (root == null || !root.canWrite()) {
                 toast(tr("Folder mod tidak bisa ditulis. Tambahkan ulang foldernya.", "Can't write to the mod folder. Add the folder again."))
-                setBusy(false); return@job
+                panel.aborted(); setBusy(false); return@job
             }
             var ok = 0
             val states = list.map { (it.title ?: it.id) to ProgressPanel.ItemState.PENDING }.toMutableList()
@@ -3413,12 +3423,14 @@ class MainActivity : AppCompatActivity() {
                                 } else {
                                     AppLog.w("Cek isi ${m.workshopId} (${m.displayName}): folder tidak ditemukan ${m.sourceUri} / ${m.subPath}")
                                     panel.log("FAIL", tr("${m.displayName}: folder tidak ada (scan ulang)", "${m.displayName}: folder missing (rescanned)"), error = true)
+                                    panel.failed()
                                     m.updateAvailable = false
                                     m.status = tr("Gagal: folder mod tidak ada di HP (sudah dicek ulang). Tekan DEL untuk buang dari daftar.", "Failed: mod folder is not on the phone (rescanned). Tap DEL to remove it from the list.")
                                 }
                             } catch (e: Exception) {
                                 AppLog.e("Cek isi ${m.workshopId} (${m.displayName}) gagal", e)
                                 panel.log("FAIL", "${m.displayName}: ${e.message}", error = true)
+                                panel.failed()
                                 m.updateAvailable = false
                                 m.status = tr("Gagal cek isi: ${e.message ?: e.javaClass.simpleName}", "Failed content check: ${e.message ?: e.javaClass.simpleName}")
                             }
@@ -3445,6 +3457,7 @@ class MainActivity : AppCompatActivity() {
                 toast(if (updates == 0) tr("Semua mod sudah terbaru", "All mods are up to date") else tr("$updates mod perlu diupdate", "$updates mods need updating"))
             } catch (e: Exception) {
                 AppLog.e("Gagal cek update", e)
+                panel.aborted()
                 setBusy(false)
                 toast(tr("Gagal cek: ${e.message}. Cek koneksi internet.", "Check failed: ${e.message}. Check your internet connection."))
             }
@@ -3523,6 +3536,7 @@ class MainActivity : AppCompatActivity() {
             setBusy(true, tr("Menghubungkan ke Steam…", "Connecting to Steam…"))
             panel.start(tr("UPDATE MOD · ${list.size} MOD", "UPDATE · ${list.size} MODS"), tr("Menghubungkan ke Steam…", "Connecting to Steam…"), "LOGIN")
             if (!ensureSteam()) {
+                panel.aborted()
                 setBusy(false)
                 return@job
             }
@@ -3834,7 +3848,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             job {
                 setBusy(true, tr("Login Steam…", "Steam login…"))
-                ensureSteam(forceAccount = true)
+                if (!ensureSteam(forceAccount = true)) panel.aborted()
                 setBusy(false)
                 refreshSteamStatus()
             }
