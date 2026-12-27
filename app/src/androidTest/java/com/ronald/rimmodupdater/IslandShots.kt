@@ -55,9 +55,7 @@ class IslandShots {
             busy(true)
             // startBackground bisa memunculkan izin notifikasi / baterai: tutup
             Thread.sleep(1200)
-            repeat(2) {
-                if (!a.hasWindowFocus()) { shot("dialog"); inst.uiAutomation.executeShellCommand("input keyevent 4"); Thread.sleep(900) }
-            }
+            shot("first")
             busy(false)
             sc.onActivity { panel.hide() }
             Thread.sleep(3800)
