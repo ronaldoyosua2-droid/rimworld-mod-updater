@@ -55,12 +55,11 @@ class IslandShots {
             // startBackground bisa memunculkan izin notifikasi / baterai: tutup
             Thread.sleep(1200)
             fun scale(v: Int) { inst.uiAutomation.executeShellCommand("settings put global animator_duration_scale $v"); Thread.sleep(1500) }
+            sc.onActivity { panel.hide() }
+            Thread.sleep(2500)
             scale(12)
             sc.onActivity { panel.start("UPDATE · 2 OF 3", "IsoRim Compatibility", "DOWNLOAD"); panel.fraction(0.4f); panel.items(listOf("RimMarket" to ProgressPanel.ItemState.DONE)) }
-            repeat(12) { shot("in"); Thread.sleep(250) }
-            Thread.sleep(9000)
-            sc.onActivity { panel.island.toggle() }
-            repeat(8) { shot("shrink"); Thread.sleep(250) }
+            repeat(12) { shot("in"); Thread.sleep(150) }
             Thread.sleep(9000)
             sc.onActivity { panel.hide() }
             repeat(12) { shot("out"); Thread.sleep(250) }
