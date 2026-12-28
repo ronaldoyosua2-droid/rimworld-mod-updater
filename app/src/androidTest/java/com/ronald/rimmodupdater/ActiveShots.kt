@@ -56,4 +56,37 @@ class ActiveShots {
             act { call(it, "updateActive") }; shot("update")
         }
     }
+
+    private fun texts(v: View, out: MutableList<android.widget.TextView> = mutableListOf()): List<android.widget.TextView> {
+        if (v is android.widget.TextView && v.isShown) out += v
+        if (v is android.view.ViewGroup) for (i in 0 until v.childCount) texts(v.getChildAt(i), out)
+        return out
+    }
+
+    @Test fun subscribed() {
+        ActivityScenario.launch(MainActivity::class.java).use { sc ->
+            Thread.sleep(6000)
+            lateinit var act: MainActivity
+            sc.onActivity { act = it }
+            fun open(sub: Boolean) { sc.onActivity { a -> a.javaClass.getDeclaredMethod("showInstallSearch", Boolean::class.java).apply { isAccessible = true }.invoke(a, sub) } }
+            open(true); Thread.sleep(2500); shot("login")
+            inst.uiAutomation.executeShellCommand("input keyevent 4"); Thread.sleep(1500)
+            val t = listOf("RimHUD", "Vanilla Furniture Expanded", "Harmony", "Vanilla Weapons Expanded", "Allow Tool", "Wall Light")
+            sc.onActivity { a ->
+                @Suppress("UNCHECKED_CAST") (get(a, "subsCache") as HashMap<String, List<WorkshopApi.Details>>)["rimworld"] = (1..60).map {
+                    WorkshopApi.Details(id = "29000000%02d".format(it), ok = it != 7, title = t[it % 6] + " $it", timeUpdated = 1798000000L - it * 90000, fileSize = 1_500_000L * it, appId = 294100, contentId = "5") }
+                @Suppress("UNCHECKED_CAST") (get(a, "mods") as MutableList<ModEntry>).addAll((15..60).map { ModEntry("29000000%02d".format(it), "x$it", "folder", "content://x/tree/y", "x$it") })
+            }
+            open(true); Thread.sleep(1800); shot("subs")
+            // cari: ketik di kotak
+            val root = android.view.inspector.WindowInspector.getGlobalWindowViews()
+            inst.runOnMainSync { (root.flatMap { texts(it) }.first { it is android.widget.EditText && it.hint?.contains("ubscri") == true }).text.let { } ; (root.flatMap { texts(it) }.first { it is android.widget.EditText && it.hint?.contains("ubscri") == true } as android.widget.EditText).setText("vanilla") }
+            Thread.sleep(1200); shot("subsearch")
+            inst.runOnMainSync { root.flatMap { texts(it) }.first { it.text.startsWith("INSTALL TH") }.performClick() }
+            Thread.sleep(1200); shot("subsconfirm")
+            inst.uiAutomation.executeShellCommand("input keyevent 4"); Thread.sleep(1200)
+            inst.runOnMainSync { root.flatMap { texts(it) }.first { it.text.toString() == "SEARCH" }.performClick() }
+            Thread.sleep(6000); shot("searchtab")
+        }
+    }
 }

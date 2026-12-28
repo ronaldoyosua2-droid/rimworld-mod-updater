@@ -19,6 +19,9 @@ jobs:
         if: failure()
         run: |
           grep -E "^e: |What went wrong" -A3 build.log | head -40
+          J=$(find ~/.gradle -name "javasteam-1.8.0.jar" | head -1)
+          unzip -l $J | grep -E "GetUserFiles|rpc/service/PublishedFile"
+          javap -cp $J 'in.dragonbra.javasteam.protobufs.steamclient.SteammessagesPublishedfileSteamclient$CPublishedFile_GetUserFiles_Request$Builder' | grep " set" 
       - name: KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
