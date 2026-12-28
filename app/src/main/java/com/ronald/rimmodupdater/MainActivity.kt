@@ -501,6 +501,7 @@ class MainActivity : AppCompatActivity() {
                     it.setPadding(px(2), 0, px(2), 0)
                 }
                 addView(row(bCheck, bActive, bAll, bLog).apply {
+                    isBaselineAligned = false
                     for (i in 0 until childCount) (getChildAt(i).layoutParams as LinearLayout.LayoutParams).height = px(46)
                 })
             })
