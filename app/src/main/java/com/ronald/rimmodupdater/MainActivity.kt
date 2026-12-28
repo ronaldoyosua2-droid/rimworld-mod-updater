@@ -2801,17 +2801,21 @@ class MainActivity : AppCompatActivity() {
         val local = mods.filter { it.game == g.key && it.sourceType == "folder" }
         if (local.isEmpty()) return
         val trees = activeTrees(g)
-        val need = if (g == Game.RIMWORLD) local.filter { it.packageId.isBlank() && it.sourceUri != null } else emptyList()
+        val need = local.filter { it.sourceUri != null && (g == Game.RIMWORLD && it.packageId.isBlank() || g == Game.ZOMBOID && it.modId.isBlank()) }
         val (on, ids) = withContext(Dispatchers.IO) {
             val set = trees.firstNotNullOfOrNull { ActiveMods.read(this@MainActivity, g, Uri.parse(it)) }
             set to if (set == null) emptyMap() else need.filter { it.subPath.isNotBlank() }.groupBy { it.sourceUri!! }
-                .mapValues { (root, l) -> ActiveMods.packageIds(this@MainActivity, Uri.parse(root), l.mapTo(HashSet()) { it.subPath }) }
+                .mapValues { (root, l) ->
+                    val folders = l.mapTo(HashSet()) { it.subPath }
+                    if (g == Game.ZOMBOID) ActiveMods.zomboidIds(this@MainActivity, Uri.parse(root), folders)
+                    else ActiveMods.packageIds(this@MainActivity, Uri.parse(root), folders)
+                }
         }
-        need.forEach { m -> ids[m.sourceUri]?.get(m.subPath)?.let { m.packageId = it } }
-        var changed = need.any { it.packageId.isNotBlank() }
+        need.forEach { m -> ids[m.sourceUri]?.get(m.subPath)?.let { if (g == Game.ZOMBOID) m.modId = it else m.packageId = it } }
+        var changed = ids.values.any { it.isNotEmpty() }
         local.forEach { m ->
-            val key = ActiveMods.keyOf(g, m)
-            val now = if (on == null || key == null) ActiveMods.UNKNOWN else if (key in on) ActiveMods.ON else ActiveMods.OFF
+            val keys = ActiveMods.keysOf(g, m)
+            val now = if (on == null || keys.isEmpty()) ActiveMods.UNKNOWN else if (keys.any { it in on }) ActiveMods.ON else ActiveMods.OFF
             if (m.active != now) { m.active = now; changed = true }
         }
         if (changed) {
@@ -2899,6 +2903,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun isInstalled(id: String) = mods.any { it.game == game.key && it.workshopId == id && it.sourceType != "none" }
 
+    /** Baris per tahap di tab SUBSCRIBED. */
+    private val PAGE = 40
+
     private val thumbCache = HashMap<String, android.graphics.Bitmap>()
 
     private fun loadThumb(url: String, into: android.widget.ImageView) {
@@ -2923,7 +2930,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Pencarian mod Workshop di dalam aplikasi (nama, atau populer per periode), 30 per halaman. */
-    private fun showInstallSearch() {
+    private fun showInstallSearch(startSubscribed: Boolean = false) {
         if (busy) return
         val input = EditText(this).apply {
             hint = tr("Nama mod…", "Mod name…")
@@ -2955,9 +2962,15 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
             background = boxBg(0xFF04100A.toInt(), Hx.DARK, 2)
         }
-        val box = LinearLayout(this).apply {
+        val searchPane = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(input); addView(histBox); addView(chips); addView(info); addView(results); addView(pager)
+        }
+        val tabs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val subs = SubscribedPane()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(tabs); addView(searchPane); addView(subs.view)
         }
         fun chip(text: String, on: Boolean, amber: Boolean = false, click: () -> Unit) = TextView(this).apply {
             this.text = text
@@ -3089,10 +3102,13 @@ class MainActivity : AppCompatActivity() {
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             override fun afterTextChanged(e: android.text.Editable?) { renderHistory() }
         })
-        dialog = CmdDialog(this)
+        val cmd = CmdDialog(this)
+        dialog = cmd
             .setTitle("workshop_search --game ${game.key}")
             .setView(box)
+            .setFooter(subs.installAll)
             .setNeutralButton(tr("Tutup", "Close"), null)
+            .setNegativeButton(tr("Muat ulang", "Refresh")) { _, _ -> }
             .setPositiveButton(tr("Cari", "Search")) { _, _ -> }
             .show()
         // tombol Cari tidak menutup dialog: ganti aksinya setelah tampil
@@ -3104,7 +3120,207 @@ class MainActivity : AppCompatActivity() {
             }
             dialog.window?.decorView?.let { find(it) }?.setOnClickListener { doSearch() }
         }
-        load() // awal: populer 1 bulan
+        subs.dialog = dialog
+        cmd.buttonViews[android.content.DialogInterface.BUTTON_NEGATIVE]?.setOnClickListener { subs.load(force = true) }
+        var loaded = false
+        fun tab(sub: Boolean) {
+            tabs.removeAllViews()
+            listOf(false to tr("CARI", "SEARCH"), true to "★ SUBSCRIBED").forEach { (s, label) ->
+                val on = s == sub
+                tabs.addView(TextView(this).apply {
+                    text = label
+                    textSize = 11.5f
+                    typeface = Hx.MONO_BOLD
+                    gravity = Gravity.CENTER
+                    setTextColor(if (on) Hx.ON_GREEN else Hx.GREEN)
+                    background = boxBg(if (on) Hx.GREEN else 0x00000000, Hx.GREEN, 5)
+                    setPadding(px(6), px(9), px(6), px(9))
+                    setOnClickListener { if (!on) tab(s) }
+                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { if (s) marginStart = px(8); bottomMargin = px(4) })
+            }
+            searchPane.visibility = if (sub) View.GONE else View.VISIBLE
+            cmd.buttonViews[android.content.DialogInterface.BUTTON_POSITIVE]?.visibility = if (sub) View.GONE else View.VISIBLE
+            cmd.buttonViews[android.content.DialogInterface.BUTTON_NEGATIVE]?.visibility = if (sub) View.VISIBLE else View.GONE
+            (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).hideSoftInputFromWindow(box.windowToken, 0)
+            subs.show(sub)
+            if (!sub && !loaded) { loaded = true; load() } // awal: populer 1 bulan
+        }
+        tab(startSubscribed)
+    }
+
+    /** Daftar subscribe terakhir yang diambil, per game (selama aplikasi terbuka). */
+    private val subsCache = HashMap<String, List<WorkshopApi.Details>>()
+
+    /** Tab ★ SUBSCRIBED: semua mod yang di-subscribe akun Steam, dengan pencarian dan pasang yang belum ada. */
+    private inner class SubscribedPane {
+        val g = game
+        var dialog: android.app.Dialog? = null
+        private var kind = "all"   // all / missing / installed
+        private var limit = PAGE
+        private var loading: Job? = null
+        private var typing: Runnable? = null
+        private val input = EditText(this@MainActivity).apply {
+            hint = tr("Cari di subscribe-ku…", "Search my subscriptions…")
+            inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+            setSingleLine()
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(e: android.text.Editable?) {
+                    typing?.let { ui.removeCallbacks(it) }
+                    typing = Runnable { limit = PAGE; render() }.also { ui.postDelayed(it, 250) }
+                }
+            })
+        }
+        private val chips = com.google.android.flexbox.FlexboxLayout(this@MainActivity).apply { flexWrap = com.google.android.flexbox.FlexWrap.WRAP }
+        private val info = term("", 10f, Hx.DIM).apply { setPadding(0, px(6), 0, 0) }
+        private val rows = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+        val view = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            addView(input); addView(chips); addView(info); addView(rows)
+        }
+        /** Tombol di bawah daftar, selalu terlihat. */
+        val installAll = button("", solid = true) { askInstallAll() }.apply { visibility = View.GONE }
+        private var toInstall: List<WorkshopApi.Details> = emptyList()
+
+        fun show(on: Boolean) {
+            view.visibility = if (on) View.VISIBLE else View.GONE
+            if (on) load() else installAll.visibility = View.GONE
+        }
+
+        /** Bisa dipasang: masih ada di Workshop dan bukan koleksi. */
+        private fun usable(d: WorkshopApi.Details) = d.ok && !WorkshopApi.hasNoContent(d)
+
+        fun load(force: Boolean = false) {
+            if (loading?.isActive == true) return
+            if (!force && subsCache[g.key] != null) { render(); return }
+            message(tr("> mengambil daftar dari Steam…", "> getting your list from Steam…"))
+            loading = lifecycleScope.launch {
+                try {
+                    val mine = SteamManager.subscribed(this@MainActivity, g.appId)
+                    // data publik lebih lengkap (label build, jumlah pelanggan); mod privat tetap dari akun
+                    val pub = withContext(Dispatchers.IO) {
+                        try { WorkshopApi.getDetails(mine.map { it.id }) } catch (e: Exception) { AppLog.w("Detail subscribe gagal: ${e.message}"); emptyMap() }
+                    }
+                    subsCache[g.key] = mine.map { d -> pub[d.id]?.takeIf { it.ok } ?: d }
+                    refreshSteamStatus()
+                    render()
+                } catch (_: SteamManager.LoginRequired) {
+                    refreshSteamStatus()
+                    askLogin()
+                } catch (e: CancellationException) {
+                    if (e is kotlinx.coroutines.TimeoutCancellationException) failed(tr("Steam tidak menjawab", "Steam didn't answer")) else throw e
+                } catch (e: Exception) {
+                    AppLog.e("Daftar subscribe gagal", e)
+                    failed(e.message ?: e.javaClass.simpleName)
+                }
+            }
+        }
+
+        private fun failed(why: String) = message(tr("✗ $why\n\nTekan REFRESH untuk coba lagi.", "✗ $why\n\nTap REFRESH to try again."), Hx.AMBER)
+
+        private fun list(on: Boolean) {
+            input.visibility = if (on) View.VISIBLE else View.GONE
+            chips.visibility = input.visibility
+            info.visibility = input.visibility
+            rows.removeAllViews()
+            if (!on) { toInstall = emptyList(); installAll.visibility = View.GONE }
+        }
+
+        private fun message(text: String, color: Int = Hx.DIM) {
+            list(false)
+            rows.addView(term(text, 11.5f, color).apply { gravity = Gravity.CENTER; setPadding(px(8), px(60), px(8), px(60)) })
+        }
+
+        private fun askLogin() {
+            list(false)
+            rows.gravity = Gravity.CENTER_HORIZONTAL
+            fun line(t: CharSequence, size: Float, c: Int, bold: Boolean, top: Int) = rows.addView(term(t, size, c, bold).apply {
+                gravity = Gravity.CENTER
+                setPadding(px(10), px(top), px(10), 0)
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            line("★", 30f, Hx.GREEN, true, 36)
+            line(tr("Mod yang kamu subscribe", "Your subscribed mods"), 13f, Hx.BRIGHT, true, 8)
+            line(tr("Steam hanya menunjukkan daftar ini ke akunmu sendiri. Login sekali untuk melihatnya di sini.\n\nPassword-mu tidak disimpan.",
+                "Steam only shows this list to your own account. Log in once to see it here.\n\nYour password is not saved."), 11.5f, Hx.DIM, false, 12)
+            rows.addView(button(tr("LOGIN KE STEAM", "LOGIN TO STEAM"), solid = true) {
+                dialog?.dismiss()
+                job {
+                    setBusy(true, tr("Login Steam…", "Steam login…"))
+                    val ok = ensureSteam(forceAccount = true)
+                    if (!ok) panel.aborted()
+                    setBusy(false)
+                    refreshSteamStatus()
+                    if (ok && !isFinishing) showInstallSearch(startSubscribed = true)
+                }
+            }, LinearLayout.LayoutParams(px(190), ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = px(22); bottomMargin = px(40) })
+        }
+
+        private fun render() {
+            val all = subsCache[g.key] ?: return
+            if (all.isEmpty()) {
+                message(tr("> akun ini belum subscribe mod ${g.title}", "> this account has no ${g.title} subscriptions"))
+                return
+            }
+            list(true)
+            rows.gravity = Gravity.START
+            val (have, missing) = all.partition { isInstalled(it.id) }
+            chips.removeAllViews()
+            listOf(Triple("all", tr("SEMUA", "ALL") + " ${all.size}", Hx.GREEN), Triple("missing", tr("BELUM TERPASANG", "NOT INSTALLED") + " ${missing.size}", Hx.AMBER),
+                Triple("installed", tr("TERPASANG", "INSTALLED") + " ${have.size}", Hx.GREEN)).forEach { (k, label, c) ->
+                chips.addView(TextView(this@MainActivity).apply {
+                    text = label
+                    textSize = 9.5f
+                    typeface = Hx.MONO
+                    setTextColor(if (kind == k) Hx.BRIGHT else c)
+                    background = boxBg(if (kind == k) 0x3339FF88 else 0x00000000, c, 10)
+                    setPadding(px(8), px(4), px(8), px(4))
+                    setOnClickListener { kind = k; limit = PAGE; render() }
+                    layoutParams = ViewGroup.MarginLayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { setMargins(0, px(6), px(5), 0) }
+                })
+            }
+            val q = input.text.toString().trim()
+            val pool = when (kind) { "missing" -> missing; "installed" -> have; else -> missing.sortedByDescending { it.timeUpdated } + have.sortedByDescending { it.timeUpdated } }
+            val hits = if (q.isEmpty()) pool else pool.filter { it.title?.contains(q, ignoreCase = true) == true || it.id.contains(q) }
+            info.text = when {
+                q.isNotEmpty() -> tr("> \"$q\" · ${hits.size} dari ${pool.size}", "> \"$q\" · ${hits.size} of ${pool.size}")
+                kind == "all" -> tr("> ${all.size} subscribe · yang belum terpasang di atas", "> ${all.size} subscribed · not installed first")
+                else -> "> ${hits.size}"
+            }
+            hits.take(limit).forEach { d ->
+                rows.addView(resultRow(d) {
+                    if (usable(d)) { dialog?.dismiss(); confirmInstall(d) }
+                    else toast(tr("Mod ini sudah tidak ada di Workshop, atau isinya hanya koleksi", "This mod is no longer on the Workshop, or it's only a collection"))
+                }.apply { if (!usable(d) && !isInstalled(d.id)) alpha = 0.5f })
+            }
+            if (hits.size > limit) rows.addView(term(tr("[ ${hits.size - limit} lagi ]", "[ ${hits.size - limit} more ]"), 11.5f, Hx.GREEN, bold = true).apply {
+                gravity = Gravity.CENTER
+                setPadding(px(10), px(14), px(10), px(14))
+                setOnClickListener { limit += PAGE; render() }
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            // semua yang belum ada, atau hanya hasil pencarian
+            toInstall = hits.filter { usable(it) && !isInstalled(it.id) }
+            installAll.visibility = if (toInstall.isEmpty()) View.GONE else View.VISIBLE
+            installAll.text = if (q.isEmpty()) tr("PASANG YANG BELUM ADA (${toInstall.size})", "INSTALL MISSING (${toInstall.size})")
+                else tr("PASANG ${toInstall.size} INI", if (toInstall.size == 1) "INSTALL THIS 1" else "INSTALL THESE ${toInstall.size}")
+        }
+
+        private fun askInstallAll() {
+            // Zomboid: mod khusus Build 41 dilewati, sama seperti tombol INSTALL yang mengunci mod itu
+            val old = if (g == Game.ZOMBOID) toInstall.filter { it.pzBuild == "B41" } else emptyList()
+            val go = toInstall - old.toSet()
+            val skip = if (old.isEmpty()) "" else tr("\n\n${old.size} mod khusus Build 41 dilewati.", "\n\n${old.size} Build 41 only mods are skipped.")
+            if (go.isEmpty()) { toast(tr("Semuanya khusus Build 41", "They are all Build 41 only")); return }
+            CmdDialog(this@MainActivity)
+                .setTitle(tr("Pasang ${go.size} mod?", if (go.size == 1) "Install 1 mod?" else "Install ${go.size} mods?"))
+                .setMessage(tr("Total download sekitar ${fmtSize(go.sumOf { it.fileSize })}.", "Total download about ${fmtSize(go.sumOf { it.fileSize })}.") + skip +
+                    tr("\n\nBiarkan aplikasi tetap terbuka sampai selesai.", "\n\nKeep the app open until it finishes."))
+                .setNegativeButton(tr("Batal", "Cancel"), null)
+                .setPositiveButton("INSTALL") { _, _ -> dialog?.dismiss(); installMods(go) }
+                .show()
+        }
     }
 
     private fun resultRow(d: WorkshopApi.Details, rank: String = "", onInstall: () -> Unit): View {
@@ -3373,6 +3589,7 @@ class MainActivity : AppCompatActivity() {
             panel.detail("")
             setBusy(false)
             lastRescan = System.currentTimeMillis()
+            refreshActive()
             toast(tr("Selesai: $ok dari ${list.size} mod terpasang", "Done: $ok of ${list.size} mods installed"))
         }
     }

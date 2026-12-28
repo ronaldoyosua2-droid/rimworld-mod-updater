@@ -1,4 +1,6 @@
 ### ✨ New
-- 🏝️ **The progress box now works like an iPhone Dynamic Island** — when a scan, update or install starts, the top of the screen folds away and the box springs to the top, so you can keep scrolling and searching your mods while it runs.
-- 👆 **Tap the box to shrink it** to a small pill with the mod name, percent and speed, and tap again for the terminal, mod list and LOG. The app remembers your choice.
-- ✅ When it's done you get a green check, or a red ✕ with the number of mods that failed, and then the screen goes back to normal with your list where you left it.
+- 🟢 **See which mods are active in your game** — every mod now shows **● ACTIVE** or **○ OFF**, with the total at the top. For RimWorld, pick the Config folder once; the game's files are only read, never changed.
+- ⬆️ **UPDATE ACTIVE** updates only the mods you actually play with. UPDATE ALL is still there.
+- ⇅ New filters **ACTIVE** and **OFF**, and a new "active first" sort.
+- ⭐ **Your Steam subscriptions, inside the app** — open [+] INSTALL and tap **★ SUBSCRIBED** to see, search and install the mods you subscribed to on Steam. Needs a Steam login, because Steam only shows that list to your own account.
+- 📥 **INSTALL MISSING** installs every subscribed mod that isn't on your phone yet, in one go.

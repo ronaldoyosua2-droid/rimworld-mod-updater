@@ -40,12 +40,35 @@ object ActiveMods {
         Game.KENSHI -> text.removePrefix("\uFEFF").lines().map { it.trim().lowercase() }.filter { it.endsWith(".mod") }.map { it.removeSuffix(".mod") }.toSet()
     }
 
-    /** Nama mod ini di file daftar game; null = tidak diketahui. */
-    fun keyOf(g: Game, m: ModEntry): String? = when (g) {
-        Game.RIMWORLD -> m.packageId
-        Game.ZOMBOID -> m.modId
-        Game.KENSHI -> m.name
-    }.trim().removePrefix("\\").lowercase().ifBlank { null }
+    /** Nama mod ini di file daftar game; kosong = tidak diketahui. Kenshi: nama file .mod atau nama foldernya. */
+    fun keysOf(g: Game, m: ModEntry): List<String> = when (g) {
+        Game.RIMWORLD -> listOf(m.packageId)
+        Game.ZOMBOID -> listOf(m.modId)
+        Game.KENSHI -> listOf(m.name, m.subPath)
+    }.map { it.trim().removePrefix("\\").lowercase() }.filter { it.isNotBlank() }
+
+    /** ID mod dari folder mod Zomboid (mod.info di akar, atau di folder versi seperti 42/ dan common/). */
+    fun zomboidIds(ctx: Context, root: Uri, folders: Set<String>): Map<String, String> {
+        val out = HashMap<String, String>()
+        try {
+            ModFiles.children(ctx, root, ModFiles.rootDocId(root)).filter { it.isDir && it.name in folders }.forEach { d ->
+                try {
+                    val kids = ModFiles.children(ctx, root, d.id)
+                    val info = kids.firstOrNull { !it.isDir && it.name.equals("mod.info", true) }
+                        ?: kids.filter { it.isDir && (it.name.firstOrNull()?.isDigit() == true || it.name.equals("common", true)) }.sortedByDescending { it.name }
+                            .firstNotNullOfOrNull { v -> ModFiles.children(ctx, root, v.id).firstOrNull { !it.isDir && it.name.equals("mod.info", true) } }
+                        ?: return@forEach
+                    ctx.contentResolver.openInputStream(DocumentsContract.buildDocumentUriUsingTree(root, info.id))?.bufferedReader()?.use { r ->
+                        Regex("""(?mi)^\s*id\s*=\s*([^\r\n]+)""").find(r.readText())?.groupValues?.get(1)?.trim()
+                    }?.let { out[d.name] = it }
+                } catch (_: Exception) {
+                }
+            }
+        } catch (e: Exception) {
+            AppLog.w("mod.info gagal dibaca: ${e.message}")
+        }
+        return out
+    }
 
     /** Cari dan baca file daftar di bawah folder [tree]; null kalau tidak ada / tidak terbaca. */
     fun read(ctx: Context, g: Game, tree: Uri): Set<String>? = try {

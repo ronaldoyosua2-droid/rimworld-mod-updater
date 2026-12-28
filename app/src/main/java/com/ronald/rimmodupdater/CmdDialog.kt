@@ -32,6 +32,7 @@ class CmdDialog(private val ctx: Context) {
     private var message: CharSequence? = null
     private var view: View? = null
     private var rawView = false
+    private var footer: View? = null
     private var items: Array<out CharSequence>? = null
     private var itemsListener: ((DialogInterface, Int) -> Unit)? = null
     private var single: Array<out CharSequence>? = null
@@ -51,6 +52,10 @@ class CmdDialog(private val ctx: Context) {
     fun setItems(list: Array<out CharSequence>, l: (DialogInterface, Int) -> Unit) = apply { items = list; itemsListener = l }
     fun setSingleChoiceItems(list: Array<out CharSequence>, checked: Int, l: (DialogInterface, Int) -> Unit) =
         apply { single = list; singleChecked = checked; singleListener = l }
+    /** View yang selalu terlihat di antara isi (yang digulir) dan baris tombol. */
+    fun setFooter(v: View) = apply { footer = v }
+    /** Tombol yang sudah tampil, per DialogInterface.BUTTON_…, terisi setelah [show]. */
+    val buttonViews = HashMap<Int, TextView>()
     fun setCancelable(c: Boolean) = apply { cancelable = c }
     fun setOnDismissListener(l: (DialogInterface) -> Unit) = apply { onDismiss = l }
     fun setPositiveButton(text: CharSequence, l: ((DialogInterface, Int) -> Unit)?) = apply { pos = text to l }
@@ -182,6 +187,11 @@ class CmdDialog(private val ctx: Context) {
         // isi panjang digulir; kecuali view-nya sendiri sudah bisa digulir (mis. log)
         if (view is ScrollView) holder.addView(body) else holder.addView(ScrollView(ctx).apply { addView(body) })
         root.addView(holder)
+        footer?.let { f ->
+            root.addView(f, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(px(14), px(8), px(14), 0)
+            })
+        }
 
         // tombol: [netral] [batal] [OK hijau penuh]
         val buttons = listOfNotNull(neu?.let { Triple(it, DialogInterface.BUTTON_NEUTRAL, false) },
@@ -205,6 +215,7 @@ class CmdDialog(private val ctx: Context) {
                         android.content.res.ColorStateList.valueOf(0x5539FF88), null, ColorDrawable(Color.WHITE))
                     setOnClickListener { d.dismiss(); pair.second?.invoke(d, which) }
                 }
+                buttonViews[which] = b
                 row.addView(b, if (stack) LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { if (idx > 0) topMargin = px(8) }
                 else LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { if (idx > 0) leftMargin = px(10) })
             }

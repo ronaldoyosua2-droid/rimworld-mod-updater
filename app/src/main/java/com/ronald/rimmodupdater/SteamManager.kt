@@ -798,4 +798,49 @@ object SteamManager {
         }
         out
     }
+
+    /**
+     * Mod yang di-subscribe akun yang login untuk game [appId] (hanya dibaca). Steam memberikannya hanya ke akunnya sendiri,
+     * jadi sesi anonymous → [LoginRequired].
+     */
+    suspend fun subscribed(ctx: Context, appId: Int): List<WorkshopApi.Details> = withContext(Dispatchers.IO) {
+        ensureLoggedIn(ctx, forceAccount = true)
+        val c = client ?: throw LoginRequired()
+        val me = c.steamID?.convertToUInt64() ?: throw LoginRequired()
+        val service = (c.getHandler(SteamUnifiedMessages::class.java) ?: throw Exception("SteamUnifiedMessages")).createService(PublishedFile::class.java)
+        val out = LinkedHashMap<String, WorkshopApi.Details>()
+        var page = 1
+        while (page <= 50) {
+            val req = SteammessagesPublishedfileSteamclient.CPublishedFile_GetUserFiles_Request.newBuilder().apply {
+                steamid = me
+                appid = appId
+                this.page = page
+                numperpage = 100
+                type = "mysubscriptions"
+            }.build()
+            val res = withTimeout(30_000) { service.getUserFiles(req).await() }
+            if (res.result != EResult.OK) throw Exception(tr("Steam menolak daftar subscribe (${res.result})", "Steam refused the subscription list (${res.result})"))
+            val list = res.body.publishedfiledetailsList
+            AppLog.i("Subscribe app $appId halaman $page: ${list.size} dari ${res.body.total}")
+            val before = out.size
+            list.forEach { d ->
+                val id = java.lang.Long.toUnsignedString(d.publishedfileid)
+                if (d.consumerAppid != 0 && d.consumerAppid != appId) return@forEach
+                out[id] = WorkshopApi.Details(
+                    id = id,
+                    ok = d.hcontentFile != 0L,
+                    title = d.title.ifBlank { null },
+                    timeUpdated = d.timeUpdated.toLong(),
+                    fileSize = d.fileSize,
+                    appId = d.consumerAppid,
+                    contentId = if (d.hcontentFile != 0L) java.lang.Long.toUnsignedString(d.hcontentFile) else "",
+                    previewUrl = d.previewUrl.ifBlank { null },
+                )
+            }
+            // halaman terakhir, atau Steam mengulang halaman yang sama
+            if (list.isEmpty() || out.size == before || page * 100 >= res.body.total) break
+            page++
+        }
+        out.values.toList()
+    }
 }
