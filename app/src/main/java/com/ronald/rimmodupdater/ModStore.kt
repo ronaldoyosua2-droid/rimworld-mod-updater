@@ -47,6 +47,10 @@ data class ModEntry(
     var isPrivate: Boolean = false,
     /** Kenshi: mod berisi .dll (plugin RE_Kenshi), tidak jalan di KenshiDroid. */
     var hasDll: Boolean = false,
+    /** RimWorld: packageId dari About.xml ("" = belum dibaca). */
+    var packageId: String = "",
+    /** Aktif di dalam game: [ActiveMods.ON] / OFF / UNKNOWN. */
+    var active: Int = ActiveMods.UNKNOWN,
 ) {
     /** Zomboid: satu item Workshop bisa berisi banyak mod, jadi tampilkan nama mod lokal. */
     val displayName: String
@@ -77,6 +81,8 @@ data class ModEntry(
         put("isNew", isNew)
         put("isPrivate", isPrivate)
         put("hasDll", hasDll)
+        put("packageId", packageId)
+        put("active", active)
     }
 
     companion object {
@@ -105,6 +111,8 @@ data class ModEntry(
             isNew = o.optBoolean("isNew"),
             isPrivate = o.optBoolean("isPrivate"),
             hasDll = o.optBoolean("hasDll"),
+            packageId = o.optString("packageId"),
+            active = o.optInt("active", ActiveMods.UNKNOWN),
         )
     }
 }
@@ -145,6 +153,10 @@ class ModStore(context: Context) {
     /** Folder Saves game (untuk played_time). */
     fun savesFor(game: String): String? = prefs.getString("savesTree_$game", null)
     fun setSavesFor(game: String, uri: String) = prefs.edit().putString("savesTree_$game", uri).apply()
+
+    /** Folder berisi file daftar mod aktif, kalau dipilih sendiri (mis. Config RimWorld). */
+    fun activeTreeFor(game: String): String? = prefs.getString("activeTree_$game", null)
+    fun setActiveTreeFor(game: String, uri: String) = prefs.edit().putString("activeTree_$game", uri).apply()
 
     /** Ringkasan per game: (waktu ms, jumlah mod). */
     fun lastScan(game: String): Pair<Long, Int> = prefs.getLong("lastScan_$game", 0) to prefs.getInt("lastScanN_$game", 0)

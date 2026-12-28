@@ -30,6 +30,8 @@ object Hx {
     val PINK = Color.parseColor("#FF6FB5")
     /** Mod lokal (local_mods). */
     val BLUE = Color.parseColor("#4FA3FF")
+    /** Mod yang mati di dalam game. */
+    val OFF = Color.parseColor("#7B8A80")
     val ON_GREEN = Color.parseColor("#02130A")
     val MONO: Typeface = Typeface.MONOSPACE
     val MONO_BOLD: Typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)

@@ -58,6 +58,8 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var steamStatus: TextView
     private lateinit var summaryText: TextView
+    private lateinit var updateAllButton: MaterialButton
+    private lateinit var updateActiveButton: MaterialButton
     private lateinit var drawerOutput: TextView
     private lateinit var grepInput: EditText
     private lateinit var viewButton: TextView
@@ -87,12 +89,15 @@ class MainActivity : AppCompatActivity() {
         "all" -> true
         "private" -> isPrivateMod(m)
         "new" -> m.isNew
+        "active" -> m.active == ActiveMods.ON
+        "off" -> m.active == ActiveMods.OFF
         else -> kindOf(m) == k
     }
 
-    private val kindLabels get() = listOf("all" to "ALL", "error" to "✗ ERROR", "update" to "!! UPDATE", "ok" to "✓ OK", "private" to "🔒 PRIVATE", "new" to "NEW")
+    private val kindLabels get() = listOf("all" to "ALL", "active" to "● ACTIVE", "off" to "○ OFF", "error" to "✗ ERROR", "update" to "!! UPDATE", "ok" to "✓ OK", "private" to "🔒 PRIVATE", "new" to "NEW")
     private val sortLabels get() = listOf(
         "status" to tr("status — merah dulu", "status — red first"),
+        "active" to tr("aktif dulu", "active first"),
         "nameAsc" to "name A → Z",
         "nameDesc" to "name Z → A",
         "lastUpd" to tr("last update (app) — terbaru dulu", "last update (app) — newest first"),
@@ -101,7 +106,7 @@ class MainActivity : AppCompatActivity() {
         "added" to tr("baru ditambahkan — terbaru dulu", "recently added — newest first"),
     )
     private fun sortShort(m: String) = when (m) {
-        "status" -> "status"; "nameAsc" -> "name"; "nameDesc" -> "name ↓"; "lastUpd" -> "last upd"
+        "status" -> "status"; "active" -> "active"; "nameAsc" -> "name"; "nameDesc" -> "name ↓"; "lastUpd" -> "last upd"
         "wsUpd" -> "workshop"; "size" -> "size"; else -> "added"
     }
 
@@ -117,7 +122,7 @@ class MainActivity : AppCompatActivity() {
             chipRow.removeAllViews()
             kindLabels.forEach { (key, label) ->
                 val n = all.count { matchesKind(it, key) }
-                val c = when (key) { "error" -> Hx.RED; "update" -> Hx.AMBER; "private" -> Hx.PINK; else -> Hx.GREEN }
+                val c = when (key) { "error" -> Hx.RED; "update" -> Hx.AMBER; "private" -> Hx.PINK; "off" -> Hx.OFF; else -> Hx.GREEN }
                 chipRow.addView(TextView(this).apply {
                     text = "$label $n"
                     textSize = 9.5f
@@ -454,10 +459,13 @@ class MainActivity : AppCompatActivity() {
             else pickFolder.launch(null)
         }
         val bLink = button("[+] LINK/ID") { askAddLink() }
-        val bCheck = button("SCAN UPDATE", solid = true) { scanAll() }
-        val bAll = button("UPDATE ALL") { updateAll() }
+        val bCheck = button("SCAN\nUPDATE", solid = true) { scanAll() }
+        val bAll = button("UPDATE\nALL") { updateAll() }
+        val bActive = button("UPDATE\nACTIVE", solid = true) { updateActive() }
+        updateAllButton = bAll
+        updateActiveButton = bActive
         val bLog = button("LOG") { showLogDialog() }
-        actionButtons += listOf(bInstall, bFolder, bLink, bCheck, bAll)
+        actionButtons += listOf(bInstall, bFolder, bLink, bCheck, bActive, bAll)
 
         headerReveal = ScanReveal(this).apply {
             addView(LinearLayout(this@MainActivity).apply {
@@ -480,10 +488,21 @@ class MainActivity : AppCompatActivity() {
                 summaryText = term("", 11.5f, Hx.DIM).apply {
                     setLineSpacing(px(2).toFloat(), 1f)
                     setPadding(0, 0, 0, px(8))
+                    // daftar mod aktif belum terbaca: ketuk untuk memilih foldernya
+                    setOnClickListener { if (activeUnknown() && !busy) askActiveFolder() }
                 }
                 addView(summaryText)
                 addView(row(bInstall, bFolder, bLink))
-                addView(row(bCheck, bAll, bLog))
+                // empat tombol sebaris: tulisan dua baris
+                listOf(bCheck, bActive, bAll, bLog).forEach {
+                    it.isSingleLine = false
+                    it.maxLines = 2
+                    it.textSize = 10.5f
+                    it.setPadding(px(2), 0, px(2), 0)
+                }
+                addView(row(bCheck, bActive, bAll, bLog).apply {
+                    for (i in 0 until childCount) (getChildAt(i).layoutParams as LinearLayout.LayoutParams).height = px(46)
+                })
             })
         }
         // selama proses berjalan bagian atas ini melipat, supaya daftar mod lebih luas
@@ -756,6 +775,7 @@ class MainActivity : AppCompatActivity() {
             headerReveal.reveal(0, 450)
             animateList = true
             renderList()
+            lifecycleScope.launch { refreshActive(ask = true) }
         }, 220)
     }
 
@@ -1401,6 +1421,25 @@ class MainActivity : AppCompatActivity() {
         sb.append(hl("> last_scan  : ", if (scanT > 0) fmtMs(scanT) else "never", if (scanT > 0) " · $scanN mods" else ""))
         sb.append("\n")
         sb.append(hl("> last_update: ", if (updT > 0) fmtMs(updT) else "never", if (updT > 0) " · $updN mods" else ""))
+        val local = visible.filter { it.sourceType == "folder" }
+        if (local.isNotEmpty()) {
+            sb.append("\n")
+            if (activeUnknown()) {
+                val a = sb.length
+                sb.append(hl("> active     : ", tr("belum diketahui, ketuk untuk atur", "unknown, tap to set up"), ""))
+                sb.setSpan(android.text.style.ForegroundColorSpan(Hx.AMBER), a + 15, sb.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            } else {
+                val off = local.count { it.active == ActiveMods.OFF }
+                val lost = local.count { it.active == ActiveMods.UNKNOWN }
+                sb.append(hl("> active     : ", tr("${local.count { it.active == ActiveMods.ON }} dari ${local.size} mod", "${local.count { it.active == ActiveMods.ON }} of ${local.size} mods"),
+                    " · $off off" + if (lost > 0) " · $lost ?" else ""))
+            }
+        }
+        if (::updateAllButton.isInitialized) {
+            fun n(l: List<ModEntry>) = if (l.isEmpty()) "" else " (${l.size})"
+            updateAllButton.text = "UPDATE\nALL" + n(updatable())
+            updateActiveButton.text = "UPDATE\nACTIVE" + n(updatable().filter { it.active == ActiveMods.ON })
+        }
         val privN = visible.count { isPrivateMod(it) }
         if (privN > 0) {
             sb.append("\n")
@@ -1433,7 +1472,7 @@ class MainActivity : AppCompatActivity() {
         // tombol ⇅ menampilkan filter & urutan aktif
         val fk = filterKind
         val sm = sortMode
-        viewButton.text = "⇅ " + (if (fk == "all") "" else kindLabels.first { it.first == fk }.second.removePrefix("✗ ").removePrefix("!! ").removePrefix("✓ ") + " · ") + sortShort(sm)
+        viewButton.text = "⇅ " + (if (fk == "all") "" else kindLabels.first { it.first == fk }.second.removePrefix("✗ ").removePrefix("!! ").removePrefix("✓ ").removePrefix("● ").removePrefix("○ ") + " · ") + sortShort(sm)
         val q = filterQuery.lowercase()
         val order = visible.withIndex().associate { it.value to it.index }
         val list = visible
@@ -1442,6 +1481,7 @@ class MainActivity : AppCompatActivity() {
                 it.subPath.lowercase().contains(q) || it.workshopId.contains(q) || (it.remoteTitle?.lowercase()?.contains(q) == true) }
             .let { l ->
                 when (sm) {
+                    "active" -> l.sortedWith(compareBy({ when (it.active) { ActiveMods.ON -> 0; ActiveMods.OFF -> 2; else -> 1 } }, { severity(it) }))
                     "nameAsc" -> l.sortedBy { it.displayName.lowercase() }
                     "nameDesc" -> l.sortedByDescending { it.displayName.lowercase() }
                     "lastUpd" -> l.sortedByDescending { it.lastUpdated }
@@ -1538,7 +1578,7 @@ class MainActivity : AppCompatActivity() {
             titleText.setSpan(android.text.style.RelativeSizeSpan(0.7f), a, titleText.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         titleText.append("  ⧉")
-        box.addView(term(titleText, 14f, Hx.BRIGHT, bold = true).apply {
+        val title = term(titleText, 14f, Hx.BRIGHT, bold = true).apply {
             // ketuk = salin nama, tekan lama = menu (salin folder, cari di Workshop, buka halaman)
             setOnClickListener {
                 copyText(m.displayName, tr("Nama mod", "Mod name"))
@@ -1546,6 +1586,15 @@ class MainActivity : AppCompatActivity() {
                 if (m.workshopId.isBlank()) openUrl(workshopSearchUrl(m.displayName))
             }
             setOnLongClickListener { modMenu(m); true }
+        }
+        box.addView(if (m.active == ActiveMods.UNKNOWN) title else LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            val on = m.active == ActiveMods.ON
+            addView(term(if (on) "● ACTIVE" else "○ OFF", 9f, if (on) Hx.ON_GREEN else Hx.OFF, bold = true).apply {
+                setPadding(px(7), px(2), px(7), px(2))
+                background = boxBg(if (on) Hx.GREEN else 0x00000000, if (on) Hx.GREEN else Hx.OFF, 9)
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = px(6); topMargin = px(1) })
         })
         val src = when (m.sourceType) {
             "folder" -> "folder"
@@ -1638,6 +1687,7 @@ class MainActivity : AppCompatActivity() {
                 topMargin = px(8); bottomMargin = px(8)
             })
             addView(box, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            if (m.active == ActiveMods.OFF) alpha = 0.66f
         }
         return ScanReveal(this).apply {
             addView(inner)
@@ -2648,7 +2698,7 @@ class MainActivity : AppCompatActivity() {
         if (System.currentTimeMillis() - lastUpdateCheck > 10 * 60_000L) checkAppUpdate(manual = false)
         showWhatsNewOnce()
         // kembali ke aplikasi (mis. dari Zomdroid): cek folder mod, mod baru langsung muncul
-        if (!busy && System.currentTimeMillis() - lastRescan > 5000) lifecycleScope.launch { rescanFolders() }
+        if (!busy && System.currentTimeMillis() - lastRescan > 5000) lifecycleScope.launch { rescanFolders(); refreshActive(ask = true) }
     }
 
     /**
@@ -2732,6 +2782,86 @@ class MainActivity : AppCompatActivity() {
         return added to gone
     }
 
+    // ------------------------------------------------------------------ mod aktif di dalam game
+
+    /** Tidak satu pun mod folder diketahui aktif / mati (file daftar game belum terbaca). */
+    private fun activeUnknown() = visible.none { it.sourceType == "folder" && it.active != ActiveMods.UNKNOWN }
+
+    /** Folder yang mungkin berisi file daftar mod aktif. */
+    private fun activeTrees(g: Game): List<String> = (listOfNotNull(store.activeTreeFor(g.key)) + when (g) {
+        Game.RIMWORLD -> listOfNotNull(store.savesFor(g.key))
+        Game.ZOMBOID -> mods.filter { it.game == g.key && it.sourceType == "folder" }.mapNotNull { it.sourceUri } + listOfNotNull(store.outputFor(g.key))
+        Game.KENSHI -> listOfNotNull(store.outputFor(g.key), store.extraFor(g.key))
+    }).distinct()
+
+    /** Baca ulang daftar mod aktif dari file game. [ask]: tawarkan memilih folder kalau tidak ketemu (sekali per game). */
+    private suspend fun refreshActive(ask: Boolean = false) {
+        val g = game
+        val local = mods.filter { it.game == g.key && it.sourceType == "folder" }
+        if (local.isEmpty()) return
+        val trees = activeTrees(g)
+        val need = if (g == Game.RIMWORLD) local.filter { it.packageId.isBlank() && it.sourceUri != null } else emptyList()
+        val (on, ids) = withContext(Dispatchers.IO) {
+            val set = trees.firstNotNullOfOrNull { ActiveMods.read(this@MainActivity, g, Uri.parse(it)) }
+            set to if (set == null) emptyMap() else need.filter { it.subPath.isNotBlank() }.groupBy { it.sourceUri!! }
+                .mapValues { (root, l) -> ActiveMods.packageIds(this@MainActivity, Uri.parse(root), l.mapTo(HashSet()) { it.subPath }) }
+        }
+        need.forEach { m -> ids[m.sourceUri]?.get(m.subPath)?.let { m.packageId = it } }
+        var changed = need.any { it.packageId.isNotBlank() }
+        local.forEach { m ->
+            val key = ActiveMods.keyOf(g, m)
+            val now = if (on == null || key == null) ActiveMods.UNKNOWN else if (key in on) ActiveMods.ON else ActiveMods.OFF
+            if (m.active != now) { m.active = now; changed = true }
+        }
+        if (changed) {
+            AppLog.i("Mod aktif ${g.key}: " + if (on == null) "tidak terbaca" else "${local.count { it.active == ActiveMods.ON }} dari ${local.size} (${on.size} di file game)")
+            store.save(mods)
+            if (g == game) renderList()
+        }
+        // tawarkan sekali saja, dan jangan menumpuk di atas jendela What's new
+        if (on == null && ask && g == game && !busy && !whatsNewShown && !isFinishing && !uiPrefs.getBoolean("activeAsked_${g.key}", false)) {
+            uiPrefs.edit().putBoolean("activeAsked_${g.key}", true).apply()
+            askActiveFolder()
+        }
+    }
+
+    private fun askActiveFolder() {
+        val where = when (game) {
+            Game.RIMWORLD -> tr("Pilih folder Config RimWorld di RimDroid (folder yang berisi ModsConfig.xml).",
+                "Pick RimWorld's Config folder in RimDroid (the folder with ModsConfig.xml).")
+            Game.ZOMBOID -> tr("Pilih folder Zomboid di Zomdroid (di dalamnya ada mods/default.txt). Aktifkan mod dari menu utama game dulu supaya filenya ada.",
+                "Pick the Zomboid folder in Zomdroid (it has mods/default.txt inside). Turn mods on in the game's main menu first, so the file exists.")
+            Game.KENSHI -> tr("Pilih folder instance KenshiDroid (di dalamnya ada data/mods.cfg).",
+                "Pick your KenshiDroid instance folder (it has data/mods.cfg inside).")
+        }
+        CmdDialog(this)
+            .setTitle("active_mods · ${game.title.uppercase()}")
+            .setMessage(where + tr("\n\nFile itu hanya dibaca, tidak diubah. Cukup sekali.", "\n\nIt is only read, never changed. You only do this once."))
+            .setNeutralButton(tr("Nanti", "Later"), null)
+            .setPositiveButton(tr("Pilih folder", "Pick folder")) { _, _ -> pickActive.launch(null) }
+            .show()
+    }
+
+    private val pickActive = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) lifecycleScope.launch {
+            val g = game
+            val found = withContext(Dispatchers.IO) { ActiveMods.read(this@MainActivity, g, uri) }
+            if (found == null) {
+                CmdDialog(this@MainActivity)
+                    .setTitle("active_mods · ${g.title.uppercase()}")
+                    .setMessage(tr("${ActiveMods.fileName(g)} tidak ada di folder itu.", "${ActiveMods.fileName(g)} is not in that folder."))
+                    .setNeutralButton(tr("Batal", "Cancel"), null)
+                    .setPositiveButton(tr("Pilih lagi", "Pick again")) { _, _ -> askActiveFolder() }
+                    .show()
+                return@launch
+            }
+            persist(uri)
+            store.setActiveTreeFor(g.key, uri.toString())
+            refreshActive()
+            toast(tr("${visible.count { it.active == ActiveMods.ON }} mod aktif", "${visible.count { it.active == ActiveMods.ON }} mods active"))
+        }
+    }
+
     /** SCAN UPDATE: baca ulang folder dulu, cari ID untuk mod baru (Zomboid), lalu cek update. */
     /** true selama SCAN membaca folder (sebelum cek Workshop): klik tambahan diabaikan. */
     private var scanStarting = false
@@ -2745,6 +2875,7 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             try {
                 rescanFolders()
+                refreshActive()
             } finally {
                 scanStarting = false
                 actionButtons.forEach { it.isEnabled = !busy }
@@ -3496,8 +3627,20 @@ class MainActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------------ update
 
-    private fun updateAll() {
-        val list = visible.filter { it.updateAvailable && it.workshopId.isNotBlank() }
+    private fun updatable() = visible.filter { it.updateAvailable && it.workshopId.isNotBlank() }
+
+    /** Hanya mod yang aktif di dalam game. */
+    private fun updateActive() {
+        if (activeUnknown()) { askActiveFolder(); return }
+        val list = updatable().filter { it.active == ActiveMods.ON }
+        if (list.isEmpty() && updatable().isNotEmpty()) {
+            toast(tr("Tidak ada mod aktif yang perlu diupdate", "No active mods need updating"))
+            return
+        }
+        updateAll(list)
+    }
+
+    private fun updateAll(list: List<ModEntry> = updatable()) {
         if (list.isEmpty()) {
             toast(tr("Tidak ada mod yang perlu diupdate. Tekan \"Cek update\" dulu.", "No mods need updating. Tap SCAN UPDATE first."))
             return
@@ -3803,6 +3946,7 @@ class MainActivity : AppCompatActivity() {
             panel.log("TIME", "download ${fmtDur(dlSecs)} · copy ${fmtDur(cpSecs)}", "✓")
             AppLog.i("Waktu update ${m.workshopId}: download ${dlSecs} dtk, salin ${cpSecs} dtk ($copyTotal file)")
             m.localTime = maxOf(System.currentTimeMillis() / 1000, m.remoteTime)
+            m.packageId = "" // dibaca ulang, siapa tahu berubah
             m.lastUpdated = System.currentTimeMillis()
             m.updateAvailable = false
             m.installedVersion = m.remoteVersion

@@ -622,9 +622,9 @@ object ModFiles {
 
     // ---------------------------------------------------------------- Project Zomboid
 
-    private data class Child(val id: String, val name: String, val isDir: Boolean)
+    internal data class Child(val id: String, val name: String, val isDir: Boolean)
 
-    private fun children(ctx: Context, treeUri: Uri, docId: String): List<Child> {
+    internal fun children(ctx: Context, treeUri: Uri, docId: String): List<Child> {
         val uri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
         val cols = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
