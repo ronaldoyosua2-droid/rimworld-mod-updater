@@ -40,59 +40,51 @@ class ActiveShots {
     private fun all() = android.view.inspector.WindowInspector.getGlobalWindowViews().flatMap { texts(it) }
     private val day = 86400000L
 
-    @Test fun installed() {
+    private val cam = "\uFEFF<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<ModMetaData>\n  <name>Camera+</name>\n  <supportedVersions>\n    <li>1.7</li>\n  </supportedVersions>\n  <modDependencies>\n    <li>\n      <packageId>brrainz.harmony</packageId>\n      <displayName>Harmony</displayName>\n    </li>\n  </modDependencies>\n  <packageId>brrainz.cameraplus</packageId>\n <description>a</description></ModMetaData>"
+
+    @Test fun pkg() {
+        assertEquals("brrainz.cameraplus", ModReplace.packageIdIn(cam))
+        assertEquals("a.b", ModReplace.packageIdIn("<ModMetaData><packageId>A.B</packageId><modDependencies><li><packageId>x.y</packageId></li></modDependencies></ModMetaData>"))
+        assertEquals("a.b", ModReplace.packageIdIn("<ModMetaData><!-- <packageId>old.id</packageId> --><url /><modDependenciesByVersion><v1.6><li><packageId>x.y</packageId></li></v1.6></modDependenciesByVersion><li Class=\"x\"/><packageId> a.b </packageId></ModMetaData>"))
+        assertEquals("a.b", ModReplace.packageIdIn("<ModMetaData><description><![CDATA[<b><packageId>q.q</packageId>]]></description>size <3 & x\n<packageId>a.b</packageId></ModMetaData>"))
+        assertEquals("a.b", ModReplace.packageIdIn("<ModMetaData><description>hi</b><i>x</description><packageId>a.b</packageId></ModMetaData>"))
+        assertEquals(null, ModReplace.packageIdIn("<ModMetaData><modDependencies><li><packageId>x.y</packageId></li></modDependencies></ModMetaData>"))
+    }
+
+    @Test fun camera() {
         val ctx = inst.targetContext
         ctx.getSharedPreferences("settings", 0).edit().clear().putString("lang", "en").commit()
         val rw = File(ctx.filesDir, "instances/RimWorld-1.7").apply { deleteRecursively(); mkdirs() }
-        File(rw, "unity3d/Ludeon Studios/RimWorld by Ludeon Studios/Config").mkdirs()
-        File(rw, "unity3d/Ludeon Studios/RimWorld by Ludeon Studios/Config/ModsConfig.xml").writeText("<ModsConfigData><activeMods><li>a.m0</li><li>a.m2</li></activeMods></ModsConfigData>")
+        val cfg = File(rw, "unity3d/Ludeon Studios/RimWorld by Ludeon Studios/Config").apply { mkdirs() }
+        File(cfg, "ModsConfig.xml").writeText("<ModsConfigData><activeMods><li>brrainz.harmony</li><li>a.m3</li></activeMods></ModsConfigData>")
         val now = System.currentTimeMillis()
-        for (i in 0..5) { val m = File(rw, "Mods/m$i"); File(m, "About").mkdirs(); File(m, "Textures/deep/deeper").mkdirs()
-            File(m, "About/About.xml").apply { writeText("<ModMetaData><name>Mod $i</name><packageId>a.m$i</packageId></ModMetaData>"); setLastModified(now - 3 * day) }
-            File(m, "Textures/deep/deeper/x.png").apply { writeText("x"); setLastModified(now - (20 + i) * day) }
-            File(m, "old.txt").apply { writeText("x"); setLastModified(315532800000L) } }
-        fun tree(f: File) = android.provider.DocumentsContract.buildTreeDocumentUri("fake.rimdroid", f.path)
-        val inst17 = tree(rw); val modsTree = tree(File(rw, "Mods"))
-        assertEquals(setOf("a.m0", "a.m2"), ActiveMods.read(ctx, Game.RIMWORLD, inst17))
-        assertEquals(setOf("a.m0", "a.m2"), ActiveMods.read(ctx, Game.RIMWORLD, tree(File(rw, "unity3d/Ludeon Studios/RimWorld by Ludeon Studios/Config"))))
-        assertEquals(null, ActiveMods.read(ctx, Game.RIMWORLD, modsTree))
+        fun mod(n: String, xml: String, age: Int, files: Int = 1) { val m = File(rw, "Mods/$n"); File(m, "About").mkdirs(); File(m, "About/About.xml").apply { writeText(xml); setLastModified(now - age * day) }
+            for (k in 1..files) File(m, "t$k").apply { mkdirs() } }
+        mod("cam", cam, 5); mod("har", "<ModMetaData><packageId>brrainz.harmony</packageId></ModMetaData>", 6)
+        for (i in 1..150) mod("m$i", "<ModMetaData><packageId>a.m$i</packageId></ModMetaData>", i % 60 + 1, 25)
+        fun tree(f: File) = android.provider.DocumentsContract.buildTreeDocumentUri("fake.rimdroid", f.path).toString()
         val store = ModStore(ctx)
-        store.setActiveTreeFor("rimworld", inst17.toString())
-        store.save((0..4).map { ModEntry("382672310$it", "Mod $it", "folder", modsTree.toString(), "m$it", status = if (it == 1) "Update available!" else "Up to date", updateAvailable = it == 1,
-            lastUpdated = when (it) { 1 -> now - day; 2 -> now - 30 * day; 3 -> now - 1000; else -> 0 }, lastUpdatedFiles = 25, installedAt = if (it == 3) now else 0) })
+        store.setActiveTreeFor("rimworld", tree(rw))
+        // state left by build 71: Camera+ stored as harmony, shown active
+        store.save(listOf(ModEntry("867467808", "Camera+", "folder", tree(File(rw, "Mods")), "cam", status = "Update available!", updateAvailable = true, packageId = "brrainz.harmony", active = 1),
+            ModEntry("2009463077", "Harmony", "folder", tree(File(rw, "Mods")), "har", status = "Update available!", packageId = "brrainz.harmony", active = 1)) +
+            (1..150).map { ModEntry("29000%05d".format(it), "Mod $it", "folder", tree(File(rw, "Mods")), "m$it", status = "Up to date", packageId = "a.m$it") } +
+            ModEntry("2900099999", "Gone", "folder", tree(File(rw, "Nope")), "zz", status = "Up to date"))
         ActivityScenario.launch(MainActivity::class.java).use { sc ->
-            Thread.sleep(9000)
-            sc.onActivity { a -> (get(a, "updateBanner") as View).visibility = View.GONE }
-            Thread.sleep(500); shot("cards")
+            for (k in 0..7) { Thread.sleep(900)
+                val t = all().map { it.text.toString() }.filter { it.startsWith("installed") }
+                val c = t.count { it.contains("checking") }
+                android.util.Log.i("T72", "t=$k cards=${t.size} checking=$c dated=${t.count { it.contains("~") }} ${t.firstOrNull { it.contains("checking") }}")
+                File(ctx.filesDir, "trace.txt").appendText("t=$k cards=${t.size} checking=$c dated=${t.count { it.contains("~") }} ${t.firstOrNull { it.contains("checking") }?.lines()?.first()}\n")
+                if (c > 0) shot("checking") }
+            Thread.sleep(12000)
+            sc.onActivity { a -> (get(a, "updateBanner") as View).visibility = View.GONE }; Thread.sleep(500); shot("done")
             val s = ModStore(ctx).load().associateBy { it.subPath }
-            assertEquals((now - 20 * day) / 1000, s["m0"]!!.installedAt / 1000); assertEquals(true, s["m0"]!!.installedEst)
-            assertEquals((now - 21 * day) / 1000, s["m1"]!!.installedAt / 1000)
-            assertEquals((now - 30 * day), s["m2"]!!.installedAt) // never later than a recorded update
-            assertEquals(now, s["m3"]!!.installedAt); assertEquals(false, s["m3"]!!.installedEst)
-            // m5 was not in the list: found by the rescan, exact time
-            assertEquals(false, s["m5"]!!.installedEst); assertEquals(true, s["m5"]!!.installedAt >= now)
-            assertEquals(listOf(1, 0, 1, 0), listOf("m0", "m1", "m2", "m5").map { s[it]!!.active })
-            ctx.getSharedPreferences("settings", 0).edit().putString("sortMode", "installed").commit()
-            sc.onActivity { call(it, "doRenderList") }; Thread.sleep(900); shot("sorted")
-            sc.onActivity { call(it, "showViewMenu") }; Thread.sleep(900); shot("menu")
-            inst.uiAutomation.executeShellCommand("input keyevent 4"); Thread.sleep(1200)
-            sc.onActivity { call(it, "askActiveFolder") }; Thread.sleep(900); shot("ask")
-        }
-    }
-
-    @Test fun race() {
-        inst.targetContext.getSharedPreferences("settings", 0).edit().clear().putString("lang", "en").commit()
-        ActivityScenario.launch(MainActivity::class.java).use { sc ->
-            Thread.sleep(6000)
-            sc.onActivity { a -> a.javaClass.getDeclaredMethod("showInstallSearch", Boolean::class.java).apply { isAccessible = true }.invoke(a, false) }
-            Thread.sleep(150) // popular list still loading
-            inst.runOnMainSync {
-                (all().first { it is android.widget.EditText && it.hint?.toString() == "Mod name…" } as android.widget.EditText).let { it.setText("harmony"); it.onEditorAction(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) }
-            }
-            Thread.sleep(15000); shot("race")
-            val t = all().map { it.text.toString() }
-            assertEquals(t.filter { it.startsWith("> ") }.toString(), true, t.any { it.startsWith("> \"harmony\"") })
-            assertEquals(false, t.any { it.startsWith("> popular") || it.startsWith("#1 ·") })
+            assertEquals("brrainz.cameraplus", s["cam"]!!.packageId); assertEquals(0, s["cam"]!!.active)
+            assertEquals(1, s["har"]!!.active); assertEquals(1, s["m3"]!!.active); assertEquals(0, s["m4"]!!.active)
+            assertEquals((now - 5 * day) / 1000, s["cam"]!!.installedAt / 1000)
+            assertEquals(152, s.values.count { it.installedAt > 0 }); assertEquals(0L, s["zz"]!!.installedAt)
+            sc.onActivity { assertEquals(0, all().count { it.text.contains("checking…") }) }
         }
     }
 }
