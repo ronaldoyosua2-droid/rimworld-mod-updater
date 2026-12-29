@@ -3112,14 +3112,7 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton(tr("Cari", "Search")) { _, _ -> }
             .show()
         // tombol Cari tidak menutup dialog: ganti aksinya setelah tampil
-        dialog.window?.decorView?.post {
-            fun find(v: View): TextView? = when (v) {
-                is TextView -> if (v.text.toString().equals(tr("Cari", "Search"), true)) v else null
-                is ViewGroup -> (0 until v.childCount).firstNotNullOfOrNull { find(v.getChildAt(it)) }
-                else -> null
-            }
-            dialog.window?.decorView?.let { find(it) }?.setOnClickListener { doSearch() }
-        }
+        cmd.buttonViews[android.content.DialogInterface.BUTTON_POSITIVE]?.setOnClickListener { doSearch() }
         subs.dialog = dialog
         cmd.buttonViews[android.content.DialogInterface.BUTTON_NEGATIVE]?.setOnClickListener { subs.load(force = true) }
         var loaded = false
