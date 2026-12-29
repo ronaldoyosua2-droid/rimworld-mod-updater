@@ -64,6 +64,7 @@ class ActiveShots {
     }
 
     @Test fun subscribed() {
+        inst.targetContext.getSharedPreferences("settings", 0).edit().clear().putString("lang", "en").commit()
         ActivityScenario.launch(MainActivity::class.java).use { sc ->
             Thread.sleep(6000)
             lateinit var act: MainActivity
