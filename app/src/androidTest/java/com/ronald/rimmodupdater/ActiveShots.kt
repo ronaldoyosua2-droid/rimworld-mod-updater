@@ -88,6 +88,11 @@ class ActiveShots {
             inst.uiAutomation.executeShellCommand("input keyevent 4"); Thread.sleep(1200)
             inst.runOnMainSync { root.flatMap { texts(it) }.first { it.text.toString() == "SEARCH" }.performClick() }
             Thread.sleep(6000); shot("searchtab")
+            inst.runOnMainSync { root.flatMap { texts(it) }.first { it is android.widget.EditText && it.hint?.toString() == "Mod name…" }.let { (it as android.widget.EditText).setText("harmony") }
+                root.flatMap { texts(it) }.last { it.text.toString() == "SEARCH" }.performClick() }
+            Thread.sleep(6000); shot("searched")
+            inst.runOnMainSync { root.flatMap { texts(it) }.first { it.text.toString() == "★ SUBSCRIBED" }.performClick() }
+            Thread.sleep(1000); shot("back")
         }
     }
 }
