@@ -76,8 +76,8 @@ class ActiveShots {
                 val c = t.count { it.contains("checking") }
                 android.util.Log.i("T72", "t=$k cards=${t.size} checking=$c dated=${t.count { it.contains("~") }} ${t.firstOrNull { it.contains("checking") }}")
                 File(ctx.filesDir, "trace.txt").appendText("t=$k cards=${t.size} checking=$c dated=${t.count { it.contains("~") }} ${t.firstOrNull { it.contains("checking") }?.lines()?.first()}\n")
-                if (c > 0) shot("checking") }
-            Thread.sleep(12000)
+                if (k < 4) shot("checking") }
+            Thread.sleep(8000)
             sc.onActivity { a -> (get(a, "updateBanner") as View).visibility = View.GONE }; Thread.sleep(500); shot("done")
             val s = ModStore(ctx).load().associateBy { it.subPath }
             assertEquals("brrainz.cameraplus", s["cam"]!!.packageId); assertEquals(0, s["cam"]!!.active)
