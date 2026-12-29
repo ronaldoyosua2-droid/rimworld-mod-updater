@@ -1,7 +1,6 @@
 ### ✨ New
-- 📅 **See when each mod was first installed** — every mod card now has an **installed** line. Mods installed from now on get the exact date and time. For mods already on your phone the date is an estimate from their files, marked with **~**.
-- ⇅ New sort: **installed, newest first**.
+- 📅 Install dates now appear **one by one** while they are being read, with **checking…** and a counter until then, and they load faster.
 
 ### 🐛 Fixed
-- 🟢 **RimWorld's active mods are now found from the instance folder** — just pick `instances/RimWorld-1.7`, no need to dig for the Config folder.
-- 🔎 Search results in [+] INSTALL are no longer replaced by the popular list when it finishes loading late.
+- 🟢 **ACTIVE / OFF was wrong for some RimWorld mods.** Mods that list a required mod first (like Camera+, which needs Harmony) were mistaken for that required mod. Every mod is now read again once, automatically.
+- 🔁 **REPLACE and local_mods** had the same mix-up and now identify each mod correctly.
