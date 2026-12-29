@@ -1,0 +1,3 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"><application>
+<provider android:name="com.ronald.rimmodupdater.FakeRimDroid" android:authorities="fake.rimdroid" android:exported="true" android:grantUriPermissions="true" android:permission="android.permission.MANAGE_DOCUMENTS"/>
+</application></manifest>

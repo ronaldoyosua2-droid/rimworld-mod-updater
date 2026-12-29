@@ -32,67 +32,67 @@ class ActiveShots {
         assertEquals(setOf("dark ui", "p-music"), ActiveMods.parse(Game.KENSHI, "Dark UI.mod\r\nP-Music.mod\r\n\r\n"))
     }
 
-    @Test fun screen() {
-        inst.targetContext.getSharedPreferences("settings", 0).edit().putString("lang", "en").commit()
-        val names = listOf("RimHUD", "Dubs Bad Hygiene", "Allow Tool", "Wall Light", "IsoRim Compatibility - [sbz] Fridge")
-        val mods = (1..20).map { ModEntry("38267231%02d".format(it), names[it % 5] + " $it", "folder", "content://x/tree/y", "m$it",
-            status = if (it % 4 == 1) "Update available!" else "Up to date", updateAvailable = it % 4 == 1) }
-        ActivityScenario.launch(MainActivity::class.java).use { sc ->
-            Thread.sleep(6000)
-            fun act(b: (MainActivity) -> Unit) { sc.onActivity(b); Thread.sleep(900) }
-            act { a ->
-                (get(a, "updateBanner") as View).visibility = View.GONE
-                @Suppress("UNCHECKED_CAST") (get(a, "mods") as MutableList<ModEntry>).addAll(mods); call(a, "doRenderList")
-            }
-            shot("unknown")
-            act { call(it, "askActiveFolder") }; shot("ask")
-            inst.uiAutomation.executeShellCommand("input keyevent 4"); Thread.sleep(1200)
-            act { a -> mods.forEachIndexed { i, m -> m.active = if (i % 3 == 2) 0 else 1 }; call(a, "doRenderList") }
-            shot("active")
-            act { call(it, "showViewMenu") }; shot("menu")
-            inst.uiAutomation.executeShellCommand("input keyevent 4"); Thread.sleep(1200)
-            act { a -> inst.targetContext.getSharedPreferences("settings", 0).edit().putString("filterKind", "off").putString("sortMode", "active").commit(); call(a, "doRenderList") }
-            shot("off")
-            act { call(it, "updateActive") }; shot("update")
-        }
-    }
-
     private fun texts(v: View, out: MutableList<android.widget.TextView> = mutableListOf()): List<android.widget.TextView> {
         if (v is android.widget.TextView && v.isShown) out += v
         if (v is android.view.ViewGroup) for (i in 0 until v.childCount) texts(v.getChildAt(i), out)
         return out
     }
+    private fun all() = android.view.inspector.WindowInspector.getGlobalWindowViews().flatMap { texts(it) }
+    private val day = 86400000L
 
-    @Test fun subscribed() {
+    @Test fun installed() {
+        val ctx = inst.targetContext
+        ctx.getSharedPreferences("settings", 0).edit().clear().putString("lang", "en").commit()
+        val rw = File(ctx.filesDir, "instances/RimWorld-1.7").apply { deleteRecursively(); mkdirs() }
+        File(rw, "unity3d/Ludeon Studios/RimWorld by Ludeon Studios/Config").mkdirs()
+        File(rw, "unity3d/Ludeon Studios/RimWorld by Ludeon Studios/Config/ModsConfig.xml").writeText("<ModsConfigData><activeMods><li>a.m0</li><li>a.m2</li></activeMods></ModsConfigData>")
+        val now = System.currentTimeMillis()
+        for (i in 0..5) { val m = File(rw, "Mods/m$i"); File(m, "About").mkdirs(); File(m, "Textures/deep/deeper").mkdirs()
+            File(m, "About/About.xml").apply { writeText("<ModMetaData><name>Mod $i</name><packageId>a.m$i</packageId></ModMetaData>"); setLastModified(now - 3 * day) }
+            File(m, "Textures/deep/deeper/x.png").apply { writeText("x"); setLastModified(now - (20 + i) * day) }
+            File(m, "old.txt").apply { writeText("x"); setLastModified(315532800000L) } }
+        fun tree(f: File) = android.provider.DocumentsContract.buildTreeDocumentUri("fake.rimdroid", f.path)
+        val inst17 = tree(rw); val modsTree = tree(File(rw, "Mods"))
+        assertEquals(setOf("a.m0", "a.m2"), ActiveMods.read(ctx, Game.RIMWORLD, inst17))
+        assertEquals(setOf("a.m0", "a.m2"), ActiveMods.read(ctx, Game.RIMWORLD, tree(File(rw, "unity3d/Ludeon Studios/RimWorld by Ludeon Studios/Config"))))
+        assertEquals(null, ActiveMods.read(ctx, Game.RIMWORLD, modsTree))
+        val store = ModStore(ctx)
+        store.setActiveTreeFor("rimworld", inst17.toString())
+        store.save((0..4).map { ModEntry("382672310$it", "Mod $it", "folder", modsTree.toString(), "m$it", status = if (it == 1) "Update available!" else "Up to date", updateAvailable = it == 1,
+            lastUpdated = when (it) { 1 -> now - day; 2 -> now - 30 * day; 3 -> now - 1000; else -> 0 }, lastUpdatedFiles = 25, installedAt = if (it == 3) now else 0) })
+        ActivityScenario.launch(MainActivity::class.java).use { sc ->
+            Thread.sleep(9000)
+            sc.onActivity { a -> (get(a, "updateBanner") as View).visibility = View.GONE }
+            Thread.sleep(500); shot("cards")
+            val s = ModStore(ctx).load().associateBy { it.subPath }
+            assertEquals((now - 20 * day) / 1000, s["m0"]!!.installedAt / 1000); assertEquals(true, s["m0"]!!.installedEst)
+            assertEquals((now - 21 * day) / 1000, s["m1"]!!.installedAt / 1000)
+            assertEquals((now - 30 * day), s["m2"]!!.installedAt) // never later than a recorded update
+            assertEquals(now, s["m3"]!!.installedAt); assertEquals(false, s["m3"]!!.installedEst)
+            // m5 was not in the list: found by the rescan, exact time
+            assertEquals(false, s["m5"]!!.installedEst); assertEquals(true, s["m5"]!!.installedAt >= now)
+            assertEquals(listOf(1, 0, 1, 0), listOf("m0", "m1", "m2", "m5").map { s[it]!!.active })
+            ctx.getSharedPreferences("settings", 0).edit().putString("sortMode", "installed").commit()
+            sc.onActivity { call(it, "doRenderList") }; Thread.sleep(900); shot("sorted")
+            sc.onActivity { call(it, "showViewMenu") }; Thread.sleep(900); shot("menu")
+            inst.uiAutomation.executeShellCommand("input keyevent 4"); Thread.sleep(1200)
+            sc.onActivity { call(it, "askActiveFolder") }; Thread.sleep(900); shot("ask")
+        }
+    }
+
+    @Test fun race() {
         inst.targetContext.getSharedPreferences("settings", 0).edit().clear().putString("lang", "en").commit()
         ActivityScenario.launch(MainActivity::class.java).use { sc ->
             Thread.sleep(6000)
-            lateinit var act: MainActivity
-            sc.onActivity { act = it }
-            fun open(sub: Boolean) { sc.onActivity { a -> a.javaClass.getDeclaredMethod("showInstallSearch", Boolean::class.java).apply { isAccessible = true }.invoke(a, sub) } }
-            open(true); Thread.sleep(2500); shot("login")
-            inst.uiAutomation.executeShellCommand("input keyevent 4"); Thread.sleep(1500)
-            val t = listOf("RimHUD", "Vanilla Furniture Expanded", "Harmony", "Vanilla Weapons Expanded", "Allow Tool", "Wall Light")
-            sc.onActivity { a ->
-                @Suppress("UNCHECKED_CAST") (get(a, "subsCache") as HashMap<String, List<WorkshopApi.Details>>)["rimworld"] = (1..60).map {
-                    WorkshopApi.Details(id = "29000000%02d".format(it), ok = it != 7, title = t[it % 6] + " $it", timeUpdated = 1798000000L - it * 90000, fileSize = 1_500_000L * it, appId = 294100, contentId = "5") }
-                @Suppress("UNCHECKED_CAST") (get(a, "mods") as MutableList<ModEntry>).addAll((15..60).map { ModEntry("29000000%02d".format(it), "x$it", "folder", "content://x/tree/y", "x$it") })
+            sc.onActivity { a -> a.javaClass.getDeclaredMethod("showInstallSearch", Boolean::class.java).apply { isAccessible = true }.invoke(a, false) }
+            Thread.sleep(150) // popular list still loading
+            inst.runOnMainSync {
+                (all().first { it is android.widget.EditText && it.hint?.toString() == "Mod name…" } as android.widget.EditText).let { it.setText("harmony"); it.onEditorAction(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) }
             }
-            open(true); Thread.sleep(1800); shot("subs")
-            // cari: ketik di kotak
-            val root = android.view.inspector.WindowInspector.getGlobalWindowViews()
-            inst.runOnMainSync { (root.flatMap { texts(it) }.first { it is android.widget.EditText && it.hint?.contains("ubscri") == true }).text.let { } ; (root.flatMap { texts(it) }.first { it is android.widget.EditText && it.hint?.contains("ubscri") == true } as android.widget.EditText).setText("vanilla") }
-            Thread.sleep(1200); shot("subsearch")
-            inst.runOnMainSync { root.flatMap { texts(it) }.first { it.text.startsWith("INSTALL TH") }.performClick() }
-            Thread.sleep(1200); shot("subsconfirm")
-            inst.uiAutomation.executeShellCommand("input keyevent 4"); Thread.sleep(1200)
-            inst.runOnMainSync { root.flatMap { texts(it) }.first { it.text.toString() == "SEARCH" }.performClick() }
-            Thread.sleep(6000); shot("searchtab")
-            inst.runOnMainSync { root.flatMap { texts(it) }.first { it is android.widget.EditText && it.hint?.toString() == "Mod name…" }.let { (it as android.widget.EditText).setText("harmony") }
-                root.flatMap { texts(it) }.last { it.text.toString() == "SEARCH" }.performClick() }
-            Thread.sleep(6000); shot("searched")
-            inst.runOnMainSync { root.flatMap { texts(it) }.first { it.text.toString() == "★ SUBSCRIBED" }.performClick() }
-            Thread.sleep(1000); shot("back")
+            Thread.sleep(15000); shot("race")
+            val t = all().map { it.text.toString() }
+            assertEquals(t.filter { it.startsWith("> ") }.toString(), true, t.any { it.startsWith("> \"harmony\"") })
+            assertEquals(false, t.any { it.startsWith("> popular") || it.startsWith("#1 ·") })
         }
     }
 }
