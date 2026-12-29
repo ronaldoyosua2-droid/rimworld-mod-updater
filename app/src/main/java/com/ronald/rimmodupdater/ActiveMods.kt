@@ -19,9 +19,12 @@ object ActiveMods {
         Game.KENSHI -> "mods.cfg"
     }
 
-    /** Folder yang boleh ditelusuri dari folder pilihan pengguna untuk menemukan file daftar. */
+    /**
+     * Folder yang boleh ditelusuri dari folder pilihan pengguna untuk menemukan file daftar.
+     * RimDroid: instances/RimWorld-1.7/unity3d/Ludeon Studios/RimWorld by Ludeon Studios/Config/ModsConfig.xml
+     */
     private val steps = mapOf(
-        Game.RIMWORLD to setOf("config", "savedata", "rimworld by ludeon studios", "ludeon studios"),
+        Game.RIMWORLD to setOf("config", "savedata", "rimworld by ludeon studios", "ludeon studios", "unity3d"),
         Game.ZOMBOID to setOf("zomboid", "mods"),
         Game.KENSHI to setOf("data"),
     )
@@ -72,7 +75,7 @@ object ActiveMods {
 
     /** Cari dan baca file daftar di bawah folder [tree]; null kalau tidak ada / tidak terbaca. */
     fun read(ctx: Context, g: Game, tree: Uri): Set<String>? = try {
-        val file = find(ctx, tree, DocumentsContract.getTreeDocumentId(tree), g, 3)
+        val file = find(ctx, tree, DocumentsContract.getTreeDocumentId(tree), g, 5)
         file?.let { id ->
             ctx.contentResolver.openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, id))
                 ?.bufferedReader()?.use { parse(g, it.readText()) }

@@ -51,6 +51,10 @@ data class ModEntry(
     var packageId: String = "",
     /** Aktif di dalam game: [ActiveMods.ON] / OFF / UNKNOWN. */
     var active: Int = ActiveMods.UNKNOWN,
+    /** Pertama kali dipasang (ms epoch). 0 = belum dicari, -1 = tidak bisa diketahui. */
+    var installedAt: Long = 0,
+    /** [installedAt] hanya perkiraan dari tanggal file tertua di folder mod. */
+    var installedEst: Boolean = false,
 ) {
     /** Zomboid: satu item Workshop bisa berisi banyak mod, jadi tampilkan nama mod lokal. */
     val displayName: String
@@ -83,6 +87,8 @@ data class ModEntry(
         put("hasDll", hasDll)
         put("packageId", packageId)
         put("active", active)
+        put("installedAt", installedAt)
+        put("installedEst", installedEst)
     }
 
     companion object {
@@ -113,6 +119,8 @@ data class ModEntry(
             hasDll = o.optBoolean("hasDll"),
             packageId = o.optString("packageId"),
             active = o.optInt("active", ActiveMods.UNKNOWN),
+            installedAt = o.optLong("installedAt"),
+            installedEst = o.optBoolean("installedEst"),
         )
     }
 }
