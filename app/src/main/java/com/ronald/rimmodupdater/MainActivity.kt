@@ -102,12 +102,13 @@ class MainActivity : AppCompatActivity() {
         "nameDesc" to "name Z → A",
         "lastUpd" to tr("last update (app) — terbaru dulu", "last update (app) — newest first"),
         "wsUpd" to tr("workshop updated — terbaru dulu", "workshop updated — newest first"),
+        "installed" to tr("installed — terbaru dulu", "installed — newest first"),
         "size" to tr("size — terbesar dulu", "size — largest first"),
         "added" to tr("baru ditambahkan — terbaru dulu", "recently added — newest first"),
     )
     private fun sortShort(m: String) = when (m) {
         "status" -> "status"; "active" -> "active"; "nameAsc" -> "name"; "nameDesc" -> "name ↓"; "lastUpd" -> "last upd"
-        "wsUpd" -> "workshop"; "size" -> "size"; else -> "added"
+        "wsUpd" -> "workshop"; "size" -> "size"; "installed" -> "installed"; else -> "added"
     }
 
     /** Menu ⇅: filter status + urutan dalam satu jendela. */
@@ -789,6 +790,7 @@ class MainActivity : AppCompatActivity() {
             AppLog.tap = { level, line -> terminalFromLog(level, line) }
             startBackground()
         } else {
+            ui.post { estimateAllInstalled() }
             AppLog.tap = null
             panel.finish()
             // notifikasi ringkasan hanya kalau pengguna sedang di aplikasi lain
@@ -1413,6 +1415,59 @@ class MainActivity : AppCompatActivity() {
         return sb
     }
 
+    /** Baris "installed" di kartu mod: tepat, perkiraan (~) atau tidak diketahui. */
+    private fun installedLine(m: ModEntry): CharSequence = when {
+        m.installedAt <= 0 -> hl("installed  : ", "unknown")
+        m.installedEst -> hl("installed  : ", "~ " + SimpleDateFormat("dd MMM yyyy", Lang.locale).format(Date(m.installedAt)), tr(" (dari tanggal file)", " (from file dates)"))
+        else -> hl("installed  : ", fmtMs(m.installedAt))
+    }
+
+    /** Perkirakan tanggal pasang [m] dari file tertuanya, kalau belum tercatat. Dipanggil di luar thread utama. */
+    private fun estimateInstalled(m: ModEntry, dir: Uri) {
+        if (m.sourceType != "folder" || m.installedAt != 0L) return
+        val t = ModFiles.oldestFile(this, dir)
+        // paling lambat saat update pertama yang tercatat: waktu itu modnya sudah ada
+        m.installedAt = if (t > 0 && m.lastUpdated > 0) minOf(t, m.lastUpdated) else t
+        m.installedEst = true
+    }
+
+    private var estimating = false
+    /** Folder yang tanggalnya gagal dibaca: tidak dicoba lagi sampai aplikasi dibuka ulang. */
+    private val estimateFailed = HashSet<String>()
+
+    /** Mod yang sudah ada sebelum tanggal pasang dicatat: perkirakan sekali di latar, lalu disimpan. */
+    private fun estimateAllInstalled() {
+        fun key(m: ModEntry) = "${m.sourceUri}/${m.subPath}"
+        val todo = mods.filter { it.sourceType == "folder" && it.installedAt == 0L && it.sourceUri != null && key(it) !in estimateFailed }
+        if (estimating || busy || todo.isEmpty()) return
+        estimating = true
+        lifecycleScope.launch {
+            var n = 0
+            try {
+                for (m in todo) {
+                    if (busy) break // jangan berebut dengan update; dilanjutkan setelah selesai
+                    withContext(Dispatchers.IO) {
+                        try {
+                            val dir = ModFiles.resolveFolder(this@MainActivity, m) ?: throw Exception("folder tidak ada")
+                            estimateInstalled(m, dir.uri)
+                        } catch (e: Exception) {
+                            AppLog.w("Tanggal pasang ${m.displayName} tidak terbaca: ${e.message}")
+                        }
+                    }
+                    if (m.installedAt == 0L) estimateFailed += key(m)
+                    else if (++n % 20 == 0) store.save(mods)
+                }
+            } finally {
+                estimating = false
+                if (n > 0) {
+                    store.save(mods)
+                    renderList()
+                    AppLog.i("Tanggal pasang diperkirakan untuk $n mod")
+                }
+            }
+        }
+    }
+
     /** Ringkasan last_scan / last_update untuk game yang dipilih. */
     private fun renderSummary() {
         if (!::summaryText.isInitialized) return
@@ -1488,6 +1543,7 @@ class MainActivity : AppCompatActivity() {
                     "lastUpd" -> l.sortedByDescending { it.lastUpdated }
                     "wsUpd" -> l.sortedByDescending { it.remoteTime }
                     "size" -> l.sortedByDescending { it.remoteSize }
+                    "installed" -> l.sortedByDescending { it.installedAt }
                     "added" -> l.sortedByDescending { order[it] ?: 0 }
                     // bawaan: merah (gagal / ID belum ketemu) → kuning (ada update) → lainnya
                     else -> l.sortedBy { severity(it) }
@@ -1626,10 +1682,15 @@ class MainActivity : AppCompatActivity() {
             else -> "> " + StatusText.localize(m.status)
         }
         if (m.sourceType != "none" || m.lastUpdated > 0) {
-            val lu = if (m.lastUpdated > 0)
+            // pemasangan lewat aplikasi juga mengisi lastUpdated: itu bukan update
+            val onlyInstalled = m.sourceType == "folder" && !m.installedEst && m.installedAt > 0 && m.lastUpdated in 1..m.installedAt + 60_000
+            val lu = if (onlyInstalled)
+                hl("last_update: ", "never", tr(" (belum pernah diupdate)", " (not updated yet)"))
+            else if (m.lastUpdated > 0)
                 hl("last_update: ", fmtMs(m.lastUpdated), " (${m.lastUpdatedFiles} files)")
             else
                 hl("last_update: ", "never", tr(" (belum pernah diupdate lewat app)", " (not updated by the app yet)"))
+            val logText = if (m.sourceType == "folder") android.text.TextUtils.concat(installedLine(m), "\n", lu) else lu
             // warna & kecepatan cahaya ikut status: merah cepat ⚠, kuning normal, hijau lambat
             val hudMode = when {
                 hidden -> HudBox.Mode.PRIVATE
@@ -1638,7 +1699,7 @@ class MainActivity : AppCompatActivity() {
                 StatusKind.isOk(m.status) -> HudBox.Mode.OK
                 else -> HudBox.Mode.INFO
             }
-            box.addView(HudBox(this, "UPD_LOG", mode = hudMode).apply { addView(term(lu, 10.5f, Hx.DIM)) },
+            box.addView(HudBox(this, "UPD_LOG", mode = hudMode).apply { addView(term(logText, 10.5f, Hx.DIM)) },
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     topMargin = px(2)
                 })
@@ -2055,6 +2116,7 @@ class MainActivity : AppCompatActivity() {
         try {
             var files = 0
             withContext(Dispatchers.IO) {
+                try { estimateInstalled(m, target.uri) } catch (e: Exception) { AppLog.w("Tanggal pasang tidak terbaca: ${e.message}") }
                 ModFiles.replaceFolder(this@MainActivity, target, root, { msg -> runOnUiThread { panel.log("COPY", msg) } }) { done, total, _, _ ->
                     files = total
                     runOnUiThread { panel.fraction(done.toFloat() / total.coerceAtLeast(1)) }
@@ -2196,6 +2258,11 @@ class MainActivity : AppCompatActivity() {
                 entry.remoteFileCount = old.remoteFileCount
                 entry.updateAvailable = old.updateAvailable
                 entry.status = old.status
+            }
+            // tanggal pertama dipasang tidak berubah saat mod yang sama dipasang / ditambah ulang
+            if (old.sourceType == "folder" && entry.sourceType == "folder") {
+                entry.installedAt = old.installedAt
+                entry.installedEst = old.installedEst
             }
             // catatan last_update selalu ikut (dulu hilang saat folder ditambah / dibaca ulang)
             if (oldSameFolder && entry.lastUpdated == 0L) {
@@ -2661,6 +2728,8 @@ class MainActivity : AppCompatActivity() {
             e.sourceType = "folder"
             e.sourceUri = rootUri
             e.subPath = f
+            e.installedAt = System.currentTimeMillis()
+            e.installedEst = false
             e.contentPrefix = if (zomboid) "mods/$f/" else ""
             if (folders.size > 1) e.name = f
             if (i > 0) mods += e
@@ -2699,7 +2768,7 @@ class MainActivity : AppCompatActivity() {
         if (System.currentTimeMillis() - lastUpdateCheck > 10 * 60_000L) checkAppUpdate(manual = false)
         showWhatsNewOnce()
         // kembali ke aplikasi (mis. dari Zomdroid): cek folder mod, mod baru langsung muncul
-        if (!busy && System.currentTimeMillis() - lastRescan > 5000) lifecycleScope.launch { rescanFolders(); refreshActive(ask = true) }
+        if (!busy && System.currentTimeMillis() - lastRescan > 5000) lifecycleScope.launch { rescanFolders(); refreshActive(ask = true); estimateAllInstalled() }
     }
 
     /**
@@ -2764,6 +2833,7 @@ class MainActivity : AppCompatActivity() {
                         modId = sm.modId,
                         isNew = true,
                         hasDll = sm.hasDll,
+                        installedAt = System.currentTimeMillis(),
                     )
                     added++
                     if (busy) panel.log("NEW", sm.name, "✓")
@@ -2832,12 +2902,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun askActiveFolder() {
         val where = when (game) {
-            Game.RIMWORLD -> tr("Pilih folder Config RimWorld di RimDroid (folder yang berisi ModsConfig.xml).",
-                "Pick RimWorld's Config folder in RimDroid (the folder with ModsConfig.xml).")
+            Game.RIMWORLD -> tr("Pilih folder instance RimWorld di RimDroid, misalnya instances/RimWorld-1.7 (bukan folder Mods). ModsConfig.xml dicari otomatis di dalamnya.",
+                "Pick your RimWorld instance folder in RimDroid, for example instances/RimWorld-1.7 (not the Mods folder). ModsConfig.xml is found inside it automatically.")
             Game.ZOMBOID -> tr("Pilih folder Zomboid di Zomdroid (di dalamnya ada mods/default.txt). Aktifkan mod dari menu utama game dulu supaya filenya ada.",
                 "Pick the Zomboid folder in Zomdroid (it has mods/default.txt inside). Turn mods on in the game's main menu first, so the file exists.")
-            Game.KENSHI -> tr("Pilih folder instance KenshiDroid (di dalamnya ada data/mods.cfg).",
-                "Pick your KenshiDroid instance folder (it has data/mods.cfg inside).")
+            Game.KENSHI -> tr("Pilih folder instance KenshiDroid, misalnya instances/Kenshi (di dalamnya ada data/mods.cfg).",
+                "Pick your KenshiDroid instance folder, for example instances/Kenshi (it has data/mods.cfg inside).")
         }
         CmdDialog(this)
             .setTitle("active_mods · ${game.title.uppercase()}")
@@ -2984,6 +3054,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = ViewGroup.MarginLayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { setMargins(0, px(6), px(5), 0) }
         }
         lateinit var load: () -> Unit
+        var loading: Job? = null
         fun renderChips() {
             chips.removeAllViews()
             chips.addView(term("🔥 " + tr("POPULER:", "POPULAR:"), 9.5f, Hx.GREEN).apply {
@@ -3029,7 +3100,9 @@ class MainActivity : AppCompatActivity() {
             val periodName = periods.firstOrNull { it.first == days }?.second ?: ""
             info.text = if (popular) tr("> memuat populer $periodName…", "> loading popular $periodName…") else tr("> mencari \"$query\"…", "> searching \"$query\"…")
             (results.parent?.parent as? ScrollView)?.scrollTo(0, 0)
-            lifecycleScope.launch {
+            // permintaan lama dibatalkan: hasilnya tidak boleh menimpa yang baru
+            loading?.cancel()
+            loading = lifecycleScope.launch {
                 val res = withContext(Dispatchers.IO) {
                     try {
                         val pg = WorkshopSearch.browse(game.appId, query.ifBlank { null }, days, page, if (b42 && game == Game.ZOMBOID) "Build 42" else null)
@@ -3554,6 +3627,7 @@ class MainActivity : AppCompatActivity() {
                             contentPrefix = if (game == Game.ZOMBOID) "mods/$folder/" else "",
                             game = game.key,
                             status = tr("Terpasang ✓ (${fmt(d.timeUpdated)})", "Installed ✓ (${fmt(d.timeUpdated)})"),
+                            installedAt = System.currentTimeMillis(),
                             lastUpdated = System.currentTimeMillis(),
                             lastUpdatedFiles = tmp.lastUpdatedFiles,
                             coverageChecked = true,
@@ -3982,6 +4056,8 @@ class MainActivity : AppCompatActivity() {
                 target = ModFiles.locateFolder(this@MainActivity, m)
                     ?: throw Exception(tr("Folder mod lama tidak ditemukan / izin hilang. Tambahkan ulang foldernya.", "Old mod folder not found / permission lost. Add the folder again."))
                 if (!target.canWrite()) throw Exception(tr("Tidak ada izin menulis ke folder mod lama", "No permission to write to the old mod folder"))
+                // sebelum file-filenya ditimpa
+                try { estimateInstalled(m, target.uri) } catch (e: Exception) { AppLog.w("Tanggal pasang tidak terbaca: ${e.message}") }
                 panel.badge(tr("CEK ISI", "CONTENT"))
                 onProgress(tr("Ambil daftar file dari Steam…", "Getting file list from Steam…"))
                 val mfDir = File(cacheDir, "mf1/${m.workshopId}")

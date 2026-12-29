@@ -641,6 +641,35 @@ object ModFiles {
         return out
     }
 
+    /**
+     * Tanggal file tertua di dalam folder [dir] (ms), untuk memperkirakan kapan mod dipasang.
+     * Tanggal kosong / tidak masuk akal (mis. 1980 dari zip) diabaikan; -1 = tidak ada tanggal yang bisa dipakai.
+     */
+    fun oldestFile(ctx: Context, dir: Uri): Long {
+        val now = System.currentTimeMillis()
+        var oldest = Long.MAX_VALUE
+        val todo = ArrayDeque(listOf(DocumentsContract.getDocumentId(dir)))
+        val cols = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+        )
+        while (todo.isNotEmpty()) {
+            val uri = DocumentsContract.buildChildDocumentsUriUsingTree(dir, todo.removeFirst())
+            ctx.contentResolver.query(uri, cols, null, null, null)?.use { c ->
+                while (c.moveToNext()) {
+                    if (c.getString(1) == DocumentsContract.Document.MIME_TYPE_DIR) { todo += c.getString(0); continue }
+                    val t = if (c.isNull(2)) 0L else c.getLong(2)
+                    if (t in MIN_FILE_DATE..now && t < oldest) oldest = t
+                }
+            }
+        }
+        return if (oldest == Long.MAX_VALUE) -1 else oldest
+    }
+
+    /** 1 Jan 2010: sebelum ini pasti bukan tanggal pasang. */
+    private const val MIN_FILE_DATE = 1262304000000L
+
     /** Baca "name=" dan "id=" dari mod.info. */
     private fun readModInfo(ctx: Context, treeUri: Uri, docId: String): Pair<String?, String?> = try {
         ctx.contentResolver.openInputStream(DocumentsContract.buildDocumentUriUsingTree(treeUri, docId))

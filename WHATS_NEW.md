@@ -1,6 +1,7 @@
 ### ✨ New
-- 🟢 **See which mods are active in your game** — every mod now shows **● ACTIVE** or **○ OFF**, with the total at the top. For RimWorld, pick the Config folder once; the game's files are only read, never changed.
-- ⬆️ **UPDATE ACTIVE** updates only the mods you actually play with. UPDATE ALL is still there.
-- ⇅ New filters **ACTIVE** and **OFF**, and a new "active first" sort.
-- ⭐ **Your Steam subscriptions, inside the app** — open [+] INSTALL and tap **★ SUBSCRIBED** to see, search and install the mods you subscribed to on Steam. Needs a Steam login, because Steam only shows that list to your own account.
-- 📥 **INSTALL MISSING** installs every subscribed mod that isn't on your phone yet, in one go.
+- 📅 **See when each mod was first installed** — every mod card now has an **installed** line. Mods installed from now on get the exact date and time. For mods already on your phone the date is an estimate from their files, marked with **~**.
+- ⇅ New sort: **installed, newest first**.
+
+### 🐛 Fixed
+- 🟢 **RimWorld's active mods are now found from the instance folder** — just pick `instances/RimWorld-1.7`, no need to dig for the Config folder.
+- 🔎 Search results in [+] INSTALL are no longer replaced by the popular list when it finishes loading late.
