@@ -3219,7 +3219,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        private fun failed(why: String) = message(tr("✗ $why\n\nTekan REFRESH untuk coba lagi.", "✗ $why\n\nTap REFRESH to try again."), Hx.AMBER)
+        private fun failed(why: String) = message(tr("✗ $why\n\nTekan MUAT ULANG untuk coba lagi.", "✗ $why\n\nTap REFRESH to try again."), Hx.AMBER)
 
         private fun list(on: Boolean) {
             input.visibility = if (on) View.VISIBLE else View.GONE
