@@ -26,6 +26,7 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -1462,7 +1463,7 @@ class MainActivity : AppCompatActivity() {
 
     private var estimating = false
     /** Folder yang tanggalnya gagal dibaca: tidak dicoba lagi sampai aplikasi dibuka ulang. */
-    private val estimateFailed = HashSet<String>()
+    private val estimateFailed: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     /** Mod yang sudah ada sebelum tanggal pasang dicatat: perkirakan sekali di latar, lalu disimpan. */
     private fun estimateAllInstalled() {
@@ -1470,43 +1471,50 @@ class MainActivity : AppCompatActivity() {
             .sortedBy { if (it.game == game.key) 0 else 1 } // game yang sedang dilihat dulu
         if (estimating || busy || todo.isEmpty()) return
         estimating = true
+        val done = java.util.concurrent.ConcurrentLinkedQueue<ModEntry>()
+        // tanggal yang baru didapat + hitungan di kartu yang sedang terlihat; sekali per detik supaya daftar tetap lancar digeser
+        fun showDates() {
+            while (true) { val m = done.poll() ?: break; updLogViews[m]?.text = updLogText(m) }
+            val r = android.graphics.Rect()
+            updLogViews.forEach { (m, v) -> if (m.sourceType == "folder" && m.installedAt == 0L && v.getGlobalVisibleRect(r)) v.text = updLogText(m) }
+        }
         lifecycleScope.launch {
             var n = 0
-            var shown = 0L
-            val roots = HashMap<String, Map<String, String>>() // isi folder induk, dibaca sekali saja
-            try {
+            val reading = launch(Dispatchers.IO) {
+                val roots = HashMap<String, Map<String, String>>() // isi folder induk, dibaca sekali saja
                 for (m in todo) {
-                    if (busy) break // jangan berebut dengan update; dilanjutkan setelah selesai
-                    withContext(Dispatchers.IO) {
-                        try {
-                            val root = Uri.parse(m.sourceUri)
-                            val top = ModFiles.rootDocId(root)
-                            val id = if (m.subPath.isEmpty()) top else roots.getOrPut(m.sourceUri!!) {
-                                ModFiles.children(this@MainActivity, root, top).filter { it.isDir }.associate { it.name.lowercase() to it.id }
-                            }[m.subPath.lowercase()] ?: throw Exception("folder tidak ada")
-                            estimateInstalled(m, android.provider.DocumentsContract.buildDocumentUriUsingTree(root, id))
-                        } catch (e: Exception) {
-                            AppLog.w("Tanggal pasang ${m.displayName} tidak terbaca: ${e.message}")
-                        }
+                    if (busy || !isActive) break // jangan berebut dengan update; dilanjutkan setelah selesai
+                    try {
+                        val root = Uri.parse(m.sourceUri)
+                        val top = ModFiles.rootDocId(root)
+                        val id = if (m.subPath.isEmpty()) top else roots.getOrPut(m.sourceUri!!) {
+                            ModFiles.children(this@MainActivity, root, top).filter { it.isDir }.associate { it.name.lowercase() to it.id }
+                        }[m.subPath.lowercase()] ?: throw Exception("folder tidak ada")
+                        estimateInstalled(m, android.provider.DocumentsContract.buildDocumentUriUsingTree(root, id))
+                        n++
+                    } catch (e: Exception) {
+                        AppLog.w("Tanggal pasang ${m.displayName} tidak terbaca: ${e.message}")
+                        estimateFailed += installKey(m)
                     }
-                    if (m.installedAt == 0L) estimateFailed += installKey(m)
-                    else if (++n % 20 == 0) store.save(mods)
-                    updLogViews[m]?.text = updLogText(m)
-                    // hitungan di kartu yang masih menunggu
-                    val t = android.os.SystemClock.uptimeMillis()
-                    if (t - shown > 700) {
-                        shown = t
-                        updLogViews.forEach { (e, v) -> if (e.installedAt == 0L) v.text = updLogText(e) }
-                    }
+                    done += m
+                }
+            }
+            try {
+                var ticks = 0
+                while (reading.isActive) {
+                    kotlinx.coroutines.delay(1000)
+                    showDates()
+                    if (++ticks % 10 == 0) store.save(mods)
                 }
             } finally {
                 estimating = false
                 if (n > 0) {
                     store.save(mods)
-                    if (sortMode == "installed") renderList()
                     AppLog.i("Tanggal pasang diperkirakan untuk $n mod")
                 }
             }
+            showDates()
+            if (n > 0 && sortMode == "installed") renderList()
         }
     }
 
