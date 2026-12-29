@@ -26,6 +26,7 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -291,6 +292,12 @@ class MainActivity : AppCompatActivity() {
         SteamManager.installCrypto()
         store = ModStore(this)
         mods.addAll(store.load())
+        // sampai build 71 packageId bisa tertukar dengan milik mod syaratnya: baca ulang semuanya sekali
+        if (!uiPrefs.getBoolean("pkgReread72", false)) {
+            mods.forEach { it.packageId = "" }
+            store.save(mods)
+            uiPrefs.edit().putBoolean("pkgReread72", true).apply()
+        }
         game = Game.of(store.currentGame)
         SteamManager.appId = game.appId
         buildUi()
@@ -1415,12 +1422,35 @@ class MainActivity : AppCompatActivity() {
         return sb
     }
 
-    /** Baris "installed" di kartu mod: tepat, perkiraan (~) atau tidak diketahui. */
+    /** Baris "installed" di kartu mod: tepat, perkiraan (~), masih dibaca, atau tidak diketahui. */
     private fun installedLine(m: ModEntry): CharSequence = when {
-        m.installedAt <= 0 -> hl("installed  : ", "unknown")
+        m.installedAt == 0L && m.sourceUri != null && installKey(m) !in estimateFailed -> {
+            val l = mods.filter { it.game == m.game && it.sourceType == "folder" }
+            hl("installed  : ", tr("dicek…", "checking…"), tr(" (membaca tanggal file ", " (reading file dates ") + "${l.count { it.installedAt != 0L }}/${l.size})")
+        }
+        m.installedAt == 0L -> hl("installed  : ", "unknown", tr(" (folder tidak terbaca)", " (can't read the folder)"))
+        m.installedAt < 0 -> hl("installed  : ", "unknown", tr(" (file tanpa tanggal)", " (files have no date)"))
         m.installedEst -> hl("installed  : ", "~ " + SimpleDateFormat("dd MMM yyyy", Lang.locale).format(Date(m.installedAt)), tr(" (dari tanggal file)", " (from file dates)"))
         else -> hl("installed  : ", fmtMs(m.installedAt))
     }
+
+    /** Isi kotak UPD_LOG di kartu mod. */
+    private fun updLogText(m: ModEntry): CharSequence {
+        // pemasangan lewat aplikasi juga mengisi lastUpdated: itu bukan update
+        val onlyInstalled = m.sourceType == "folder" && !m.installedEst && m.installedAt > 0 && m.lastUpdated in 1..m.installedAt + 60_000
+        val lu = if (onlyInstalled)
+            hl("last_update: ", "never", tr(" (belum pernah diupdate)", " (not updated yet)"))
+        else if (m.lastUpdated > 0)
+            hl("last_update: ", fmtMs(m.lastUpdated), " (${m.lastUpdatedFiles} files)")
+        else
+            hl("last_update: ", "never", tr(" (belum pernah diupdate lewat app)", " (not updated by the app yet)"))
+        return if (m.sourceType == "folder") android.text.TextUtils.concat(installedLine(m), "\n", lu) else lu
+    }
+
+    /** Teks UPD_LOG yang sedang tampil, supaya tanggal bisa muncul tanpa menggambar ulang seluruh daftar. */
+    private val updLogViews = java.util.IdentityHashMap<ModEntry, TextView>()
+
+    private fun installKey(m: ModEntry) = "${m.sourceUri}/${m.subPath}"
 
     /** Perkirakan tanggal pasang [m] dari file tertuanya, kalau belum tercatat. Dipanggil di luar thread utama. */
     private fun estimateInstalled(m: ModEntry, dir: Uri) {
@@ -1433,38 +1463,58 @@ class MainActivity : AppCompatActivity() {
 
     private var estimating = false
     /** Folder yang tanggalnya gagal dibaca: tidak dicoba lagi sampai aplikasi dibuka ulang. */
-    private val estimateFailed = HashSet<String>()
+    private val estimateFailed: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     /** Mod yang sudah ada sebelum tanggal pasang dicatat: perkirakan sekali di latar, lalu disimpan. */
     private fun estimateAllInstalled() {
-        fun key(m: ModEntry) = "${m.sourceUri}/${m.subPath}"
-        val todo = mods.filter { it.sourceType == "folder" && it.installedAt == 0L && it.sourceUri != null && key(it) !in estimateFailed }
+        val todo = mods.filter { it.sourceType == "folder" && it.installedAt == 0L && it.sourceUri != null && installKey(it) !in estimateFailed }
+            .sortedBy { if (it.game == game.key) 0 else 1 } // game yang sedang dilihat dulu
         if (estimating || busy || todo.isEmpty()) return
         estimating = true
+        val done = java.util.concurrent.ConcurrentLinkedQueue<ModEntry>()
+        // tanggal yang baru didapat + hitungan di kartu yang sedang terlihat; sekali per detik supaya daftar tetap lancar digeser
+        fun showDates() {
+            while (true) { val m = done.poll() ?: break; updLogViews[m]?.text = updLogText(m) }
+            val r = android.graphics.Rect()
+            updLogViews.forEach { (m, v) -> if (m.sourceType == "folder" && m.installedAt == 0L && v.getGlobalVisibleRect(r)) v.text = updLogText(m) }
+        }
         lifecycleScope.launch {
             var n = 0
-            try {
+            val reading = launch(Dispatchers.IO) {
+                val roots = HashMap<String, Map<String, String>>() // isi folder induk, dibaca sekali saja
                 for (m in todo) {
-                    if (busy) break // jangan berebut dengan update; dilanjutkan setelah selesai
-                    withContext(Dispatchers.IO) {
-                        try {
-                            val dir = ModFiles.resolveFolder(this@MainActivity, m) ?: throw Exception("folder tidak ada")
-                            estimateInstalled(m, dir.uri)
-                        } catch (e: Exception) {
-                            AppLog.w("Tanggal pasang ${m.displayName} tidak terbaca: ${e.message}")
-                        }
+                    if (busy || !isActive) break // jangan berebut dengan update; dilanjutkan setelah selesai
+                    try {
+                        val root = Uri.parse(m.sourceUri)
+                        val top = ModFiles.rootDocId(root)
+                        val id = if (m.subPath.isEmpty()) top else roots.getOrPut(m.sourceUri!!) {
+                            ModFiles.children(this@MainActivity, root, top).filter { it.isDir }.associate { it.name.lowercase() to it.id }
+                        }[m.subPath.lowercase()] ?: throw Exception("folder tidak ada")
+                        estimateInstalled(m, android.provider.DocumentsContract.buildDocumentUriUsingTree(root, id))
+                        n++
+                    } catch (e: Exception) {
+                        AppLog.w("Tanggal pasang ${m.displayName} tidak terbaca: ${e.message}")
+                        estimateFailed += installKey(m)
                     }
-                    if (m.installedAt == 0L) estimateFailed += key(m)
-                    else if (++n % 20 == 0) store.save(mods)
+                    done += m
+                }
+            }
+            try {
+                var ticks = 0
+                while (reading.isActive) {
+                    kotlinx.coroutines.delay(1000)
+                    showDates()
+                    if (++ticks % 10 == 0) store.save(mods)
                 }
             } finally {
                 estimating = false
                 if (n > 0) {
                     store.save(mods)
-                    renderList()
                     AppLog.i("Tanggal pasang diperkirakan untuk $n mod")
                 }
             }
+            showDates()
+            if (n > 0 && sortMode == "installed") renderList()
         }
     }
 
@@ -1525,6 +1575,7 @@ class MainActivity : AppCompatActivity() {
         renderSummary()
         lastRender = android.os.SystemClock.uptimeMillis()
         listContainer.removeAllViews()
+        updLogViews.clear()
         // tombol ⇅ menampilkan filter & urutan aktif
         val fk = filterKind
         val sm = sortMode
@@ -1682,15 +1733,6 @@ class MainActivity : AppCompatActivity() {
             else -> "> " + StatusText.localize(m.status)
         }
         if (m.sourceType != "none" || m.lastUpdated > 0) {
-            // pemasangan lewat aplikasi juga mengisi lastUpdated: itu bukan update
-            val onlyInstalled = m.sourceType == "folder" && !m.installedEst && m.installedAt > 0 && m.lastUpdated in 1..m.installedAt + 60_000
-            val lu = if (onlyInstalled)
-                hl("last_update: ", "never", tr(" (belum pernah diupdate)", " (not updated yet)"))
-            else if (m.lastUpdated > 0)
-                hl("last_update: ", fmtMs(m.lastUpdated), " (${m.lastUpdatedFiles} files)")
-            else
-                hl("last_update: ", "never", tr(" (belum pernah diupdate lewat app)", " (not updated by the app yet)"))
-            val logText = if (m.sourceType == "folder") android.text.TextUtils.concat(installedLine(m), "\n", lu) else lu
             // warna & kecepatan cahaya ikut status: merah cepat ⚠, kuning normal, hijau lambat
             val hudMode = when {
                 hidden -> HudBox.Mode.PRIVATE
@@ -1699,7 +1741,7 @@ class MainActivity : AppCompatActivity() {
                 StatusKind.isOk(m.status) -> HudBox.Mode.OK
                 else -> HudBox.Mode.INFO
             }
-            box.addView(HudBox(this, "UPD_LOG", mode = hudMode).apply { addView(term(logText, 10.5f, Hx.DIM)) },
+            box.addView(HudBox(this, "UPD_LOG", mode = hudMode).apply { addView(term(updLogText(m), 10.5f, Hx.DIM).also { updLogViews[m] = it }) },
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     topMargin = px(2)
                 })

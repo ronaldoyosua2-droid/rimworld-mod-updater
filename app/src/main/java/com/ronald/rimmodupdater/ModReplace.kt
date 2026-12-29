@@ -65,8 +65,31 @@ object ModReplace {
         dir.listFiles()?.firstOrNull { it.isDirectory && it.name.equals("About", true) }
             ?.listFiles()?.firstOrNull { it.isFile && it.name.equals("About.xml", true) }
 
-    fun packageIdIn(xml: String): String? =
-        xml.substringAfter("<packageId>", "").substringBefore("</packageId>", "").trim().lowercase().ifBlank { null }
+    private val XML_SKIP = Regex("""<!--.*?-->|<!\[CDATA\[.*?]]>|<\?.*?\?>""", RegexOption.DOT_MATCHES_ALL)
+    private val XML_TAG = Regex("""<(/?)([A-Za-z_][\w.\-]*)(?:\s[^<>]*?)?(/?)>""")
+
+    /**
+     * packageId milik mod itu sendiri: yang langsung di dalam <ModMetaData>.
+     * packageId di dalam modDependencies (syarat, mis. Harmony) sering tertulis lebih dulu dan harus dilewati.
+     */
+    fun packageIdIn(xml: String): String? {
+        val text = XML_SKIP.replace(xml, "")
+        val open = ArrayList<String>()
+        var from = 0
+        for (t in XML_TAG.findAll(text)) {
+            val name = t.groupValues[2].lowercase()
+            if (t.groupValues[1].isEmpty()) {
+                if (t.groupValues[3].isEmpty()) { open += name; from = t.range.last + 1 }
+                continue
+            }
+            if (open.size == 2 && open[1] == "packageid" && name == "packageid")
+                text.substring(from, t.range.first).trim().lowercase().ifBlank { null }?.let { return it }
+            // penutup tanpa pembuka (XML tidak rapi) diabaikan
+            val at = open.lastIndexOf(name)
+            if (at >= 0) while (open.size > at) open.removeAt(open.size - 1)
+        }
+        return null
+    }
 
     fun packageIdOf(root: File): String? = aboutXml(root)?.let { packageIdIn(it.readText()) }
 
