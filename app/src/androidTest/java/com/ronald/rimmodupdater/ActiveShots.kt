@@ -53,7 +53,7 @@ class ActiveShots {
 
     @Test fun camera() {
         val ctx = inst.targetContext
-        ctx.getSharedPreferences("settings", 0).edit().clear().putString("lang", "en").commit()
+        ctx.getSharedPreferences("settings", 0).edit().clear().putString("lang", "en").putString("filterKind", "update").commit()
         val rw = File(ctx.filesDir, "instances/RimWorld-1.7").apply { deleteRecursively(); mkdirs() }
         val cfg = File(rw, "unity3d/Ludeon Studios/RimWorld by Ludeon Studios/Config").apply { mkdirs() }
         File(cfg, "ModsConfig.xml").writeText("<ModsConfigData><activeMods><li>brrainz.harmony</li><li>a.m3</li></activeMods></ModsConfigData>")
@@ -67,17 +67,21 @@ class ActiveShots {
         store.setActiveTreeFor("rimworld", tree(rw))
         // state left by build 71: Camera+ stored as harmony, shown active
         store.save(listOf(ModEntry("867467808", "Camera+", "folder", tree(File(rw, "Mods")), "cam", status = "Update available!", updateAvailable = true, packageId = "brrainz.harmony", active = 1),
-            ModEntry("2009463077", "Harmony", "folder", tree(File(rw, "Mods")), "har", status = "Update available!", packageId = "brrainz.harmony", active = 1)) +
+            ModEntry("2009463077", "Harmony", "folder", tree(File(rw, "Mods")), "har", status = "Update available!", updateAvailable = true, packageId = "brrainz.harmony", active = 1)) +
             (1..150).map { ModEntry("29000%05d".format(it), "Mod $it", "folder", tree(File(rw, "Mods")), "m$it", status = "Up to date", packageId = "a.m$it") } +
             ModEntry("2900099999", "Gone", "folder", tree(File(rw, "Nope")), "zz", status = "Up to date"))
         ActivityScenario.launch(MainActivity::class.java).use { sc ->
-            for (k in 0..7) { Thread.sleep(900)
+            var act: MainActivity? = null
+            sc.onActivity { act = it }
+            @Suppress("UNCHECKED_CAST") val live = get(act!!, "mods") as List<ModEntry>
+            val t0 = android.os.SystemClock.uptimeMillis()
+            for (k in 0..80) { Thread.sleep(700)
                 val t = all().map { it.text.toString() }.filter { it.startsWith("installed") }
-                val c = t.count { it.contains("checking") }
-                android.util.Log.i("T72", "t=$k cards=${t.size} checking=$c dated=${t.count { it.contains("~") }} ${t.firstOrNull { it.contains("checking") }}")
-                File(ctx.filesDir, "trace.txt").appendText("t=$k cards=${t.size} checking=$c dated=${t.count { it.contains("~") }} ${t.firstOrNull { it.contains("checking") }?.lines()?.first()}\n")
-                if (k < 4) shot("checking") }
-            Thread.sleep(8000)
+                val left = live.count { it.installedAt == 0L }
+                File(ctx.filesDir, "trace.txt").appendText("${android.os.SystemClock.uptimeMillis() - t0}ms left=$left pkg=${live.count { it.packageId.isNotEmpty() }} estimating=${get(act!!, "estimating")} | ${t.joinToString(" | ") { it.lines().first() }}\n")
+                if (k in 1..12 && k % 3 == 0) shot("checking")
+                if (left <= 1) break }
+            Thread.sleep(3000)
             sc.onActivity { a -> (get(a, "updateBanner") as View).visibility = View.GONE }; Thread.sleep(500); shot("done")
             val s = ModStore(ctx).load().associateBy { it.subPath }
             assertEquals("brrainz.cameraplus", s["cam"]!!.packageId); assertEquals(0, s["cam"]!!.active)
