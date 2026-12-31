@@ -496,8 +496,13 @@ class MainActivity : AppCompatActivity() {
                 summaryText = term("", 11.5f, Hx.DIM).apply {
                     setLineSpacing(px(2).toFloat(), 1f)
                     setPadding(0, 0, 0, px(8))
-                    // daftar mod aktif belum terbaca: ketuk untuk memilih foldernya
-                    setOnClickListener { if (activeUnknown() && !busy) askActiveFolder() }
+                    // daftar mod aktif belum terbaca: ketuk untuk memilih foldernya; sudah: baris active = salin nama
+                    var tapY = 0f
+                    setOnTouchListener { _, e -> tapY = e.y; false }
+                    setOnClickListener {
+                        if (activeUnknown()) { if (!busy) askActiveFolder() }
+                        else if (onCopyLine(tapY)) copyActive()
+                    }
                 }
                 addView(summaryText)
                 addView(row(bInstall, bFolder, bLink))
@@ -1539,6 +1544,12 @@ class MainActivity : AppCompatActivity() {
                 val lost = local.count { it.active == ActiveMods.UNKNOWN }
                 sb.append(hl("> active     : ", tr("${local.count { it.active == ActiveMods.ON }} dari ${local.size} mod", "${local.count { it.active == ActiveMods.ON }} of ${local.size} mods"),
                     " · $off off" + if (lost > 0) " · $lost ?" else ""))
+                if (local.any { it.active == ActiveMods.ON }) {
+                    sb.append("  ")
+                    val a = sb.length
+                    sb.append("⧉")
+                    sb.setSpan(CopyIconSpan(px(5).toFloat(), px(1).toFloat()), a, sb.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
             }
         }
         if (::updateAllButton.isInitialized) {
@@ -1554,6 +1565,32 @@ class MainActivity : AppCompatActivity() {
             sb.setSpan(android.text.style.ForegroundColorSpan(Hx.PINK), a + 15, sb.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         summaryText.text = sb
+    }
+
+    /** Ikon salin berbingkai di ujung baris active. */
+    private class CopyIconSpan(private val pad: Float, private val stroke: Float) : android.text.style.ReplacementSpan() {
+        override fun getSize(p: android.graphics.Paint, t: CharSequence, a: Int, b: Int, fm: android.graphics.Paint.FontMetricsInt?): Int {
+            fm?.let { p.getFontMetricsInt(it) }
+            return (p.measureText(t, a, b) + pad * 2).toInt()
+        }
+
+        override fun draw(c: android.graphics.Canvas, t: CharSequence, a: Int, b: Int, x: Float, top: Int, y: Int, bottom: Int, p: android.graphics.Paint) {
+            val q = android.graphics.Paint(p).apply { color = Hx.BRIGHT }
+            c.drawText(t, a, b, x + pad, y.toFloat(), q)
+            q.apply { style = android.graphics.Paint.Style.STROKE; strokeWidth = stroke; color = Hx.GREEN }
+            val m = p.fontMetrics
+            c.drawRoundRect(x + stroke, y + m.ascent, x + p.measureText(t, a, b) + pad * 2 - stroke, y + m.descent, pad * 0.7f, pad * 0.7f, q)
+        }
+    }
+
+    /** Ketukan di tinggi [y] mengenai baris yang punya ikon salin (dengan sedikit kelonggaran untuk jari). */
+    private fun onCopyLine(y: Float): Boolean {
+        val text = summaryText.text as? android.text.Spanned ?: return false
+        val l = summaryText.layout ?: return false
+        val icon = text.getSpans(0, text.length, CopyIconSpan::class.java).firstOrNull() ?: return false
+        val line = l.getLineForOffset(text.getSpanStart(icon))
+        val mid = summaryText.totalPaddingTop + (l.getLineTop(line) + l.getLineBottom(line)) / 2f
+        return kotlin.math.abs(y - mid) <= px(20)
     }
 
     private var lastRender = 0L
@@ -2906,6 +2943,73 @@ class MainActivity : AppCompatActivity() {
         Game.ZOMBOID -> mods.filter { it.game == g.key && it.sourceType == "folder" }.mapNotNull { it.sourceUri } + listOfNotNull(store.outputFor(g.key))
         Game.KENSHI -> listOfNotNull(store.outputFor(g.key), store.extraFor(g.key))
     }).distinct()
+
+    /** Daftar mod untuk ditempel: judul, lalu satu mod bernomor per baris. */
+    private fun activeListText(g: Game, l: List<ModEntry>, links: Boolean): String =
+        tr("${g.title} - ${l.size} mod aktif", "${g.title} - ${l.size} active mods") + l.mapIndexed { i, m ->
+            "\n${i + 1}. ${m.displayName}" +
+                if (links && m.workshopId.isNotBlank()) " - https://steamcommunity.com/sharedfiles/filedetails/?id=${m.workshopId}" else ""
+        }.joinToString("")
+
+    /** Salin nama semua mod yang aktif, berurutan seperti di file daftar game. */
+    private fun copyActive() {
+        lifecycleScope.launch {
+            val g = game
+            refreshActive()
+            val order = withContext(Dispatchers.IO) { activeTrees(g).firstNotNullOfOrNull { ActiveMods.read(this@MainActivity, g, Uri.parse(it)) } }
+            if (g != game || isFinishing) return@launch
+            val pos = order?.withIndex()?.associate { (i, k) -> k to i }.orEmpty()
+            val list = mods.filter { it.game == g.key && it.sourceType == "folder" && it.active == ActiveMods.ON }
+                .sortedWith(compareBy({ m -> ActiveMods.keysOf(g, m).mapNotNull { pos[it] }.minOrNull() ?: Int.MAX_VALUE }, { it.displayName.lowercase() }))
+            if (list.isEmpty()) { toast(tr("Tidak ada mod aktif yang terbaca", "No active mods found")); return@launch }
+            showCopyActive(g, list, ordered = pos.isNotEmpty())
+        }
+    }
+
+    private fun showCopyActive(g: Game, list: List<ModEntry>, ordered: Boolean) {
+        var links = false
+        val opts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val first = list.first().displayName
+        fun render() {
+            opts.removeAllViews()
+            listOf(
+                Triple(false, tr("Nama saja", "Names only"), first),
+                Triple(true, tr("Nama + link Workshop", "Names + Workshop links"), "$first - https://steamcommunity.com/…"),
+            ).forEach { (v, label, sample) ->
+                val on = links == v
+                opts.addView(LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = boxBg(if (on) Hx.DARK else 0x00000000, if (on) Hx.GREEN else Hx.DARK, 4)
+                    setPadding(px(9), px(8), px(9), px(8))
+                    addView(term((if (on) "( • ) " else "(   ) ") + label, 11f, if (on) Hx.BRIGHT else Hx.GREEN, bold = on))
+                    addView(term(sample, 9.5f, Hx.DIM).apply {
+                        isSingleLine = true
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                        setPadding(px(40), px(2), 0, 0)
+                    })
+                    setOnClickListener { links = v; render() }
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = px(6) }
+                })
+            }
+        }
+        render()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(term(if (ordered) tr("${list.size} mod aktif, urut seperti di game", "${list.size} active mods, in the game's load order")
+                else tr("${list.size} mod aktif, urut abjad", "${list.size} active mods, A to Z"), 10.5f, Hx.DIM))
+            addView(opts)
+        }
+        CmdDialog(this)
+            .setTitle("copy --active · ${g.title.uppercase()}")
+            .setView(box)
+            .setNeutralButton(tr("Batal", "Cancel"), null)
+            .setPositiveButton(tr("Salin", "Copy") + " (${list.size})") { _, _ ->
+                getSystemService(android.content.ClipboardManager::class.java)
+                    .setPrimaryClip(android.content.ClipData.newPlainText("active mods", activeListText(g, list, links)))
+                toast(tr("${list.size} nama mod disalin", "${list.size} mod names copied"))
+            }
+            .show()
+    }
 
     /** Baca ulang daftar mod aktif dari file game. [ask]: tawarkan memilih folder kalau tidak ketemu (sekali per game). */
     private suspend fun refreshActive(ask: Boolean = false) {
