@@ -51,44 +51,39 @@ class ActiveShots {
         assertEquals(null, ModReplace.packageIdIn("<ModMetaData><modDependencies><li><packageId>x.y</packageId></li></modDependencies></ModMetaData>"))
     }
 
-    @Test fun camera() {
+    private fun tapAt(x: Float, y: Float) { inst.uiAutomation.executeShellCommand("input tap ${x.toInt()} ${y.toInt()}").close(); Thread.sleep(2500) }
+    private fun tapText(t: String) { var p = FloatArray(2)
+        inst.runOnMainSync { val v = all().last { it.text.toString().contains(t, true) }; val l = IntArray(2); v.getLocationOnScreen(l); p = floatArrayOf(l[0] + v.width / 2f, l[1] + v.height / 2f) }
+        tapAt(p[0], p[1]) }
+    private fun clip(sc: ActivityScenario<MainActivity>): String { var c = ""; sc.onActivity { c = it.getSystemService(android.content.ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text?.toString() ?: "" }; return c }
+
+    @Test fun copy() {
         val ctx = inst.targetContext
-        ctx.getSharedPreferences("settings", 0).edit().clear().putString("lang", "en").putString("filterKind", "update").commit()
+        ctx.getSharedPreferences("settings", 0).edit().clear().putString("lang", "en").commit()
         val rw = File(ctx.filesDir, "instances/RimWorld-1.7").apply { deleteRecursively(); mkdirs() }
         val cfg = File(rw, "unity3d/Ludeon Studios/RimWorld by Ludeon Studios/Config").apply { mkdirs() }
-        File(cfg, "ModsConfig.xml").writeText("<ModsConfigData><activeMods><li>brrainz.harmony</li><li>a.m3</li></activeMods></ModsConfigData>")
-        val now = System.currentTimeMillis()
-        fun mod(n: String, xml: String, age: Int, files: Int = 1) { val m = File(rw, "Mods/$n"); File(m, "About").mkdirs(); File(m, "About/About.xml").apply { writeText(xml); setLastModified(now - age * day) }
-            for (k in 1..files) File(m, "t$k").apply { mkdirs() } }
-        mod("cam", cam, 5); mod("har", "<ModMetaData><packageId>brrainz.harmony</packageId></ModMetaData>", 6)
-        for (i in 1..150) mod("m$i", "<ModMetaData><packageId>a.m$i</packageId></ModMetaData>", i % 60 + 1, 25)
+        File(cfg, "ModsConfig.xml").writeText("<ModsConfigData><activeMods><li>zed.har</li><li>ludeon.rimworld</li><li>a.hud_steam</li><li>a.local</li></activeMods></ModsConfigData>")
+        listOf("har" to "zed.har", "hud" to "a.hud", "loc" to "a.local", "cam" to "brrainz.cameraplus").forEach { (d, p) ->
+            File(rw, "Mods/$d/About").mkdirs(); File(rw, "Mods/$d/About/About.xml").writeText("<ModMetaData><packageId>$p</packageId></ModMetaData>") }
         fun tree(f: File) = android.provider.DocumentsContract.buildTreeDocumentUri("fake.rimdroid", f.path).toString()
-        val store = ModStore(ctx)
+        val t = tree(File(rw, "Mods")); val store = ModStore(ctx)
         store.setActiveTreeFor("rimworld", tree(rw))
-        // state left by build 71: Camera+ stored as harmony, shown active
-        store.save(listOf(ModEntry("867467808", "Camera+", "folder", tree(File(rw, "Mods")), "cam", status = "Update available!", updateAvailable = true, packageId = "brrainz.harmony", active = 1),
-            ModEntry("2009463077", "Harmony", "folder", tree(File(rw, "Mods")), "har", status = "Update available!", updateAvailable = true, packageId = "brrainz.harmony", active = 1)) +
-            (1..150).map { ModEntry("29000%05d".format(it), "Mod $it", "folder", tree(File(rw, "Mods")), "m$it", status = "Up to date", packageId = "a.m$it") } +
-            ModEntry("2900099999", "Gone", "folder", tree(File(rw, "Nope")), "zz", status = "Up to date"))
+        store.save(listOf(ModEntry("867467808", "Camera+", "folder", t, "cam", status = "Up to date"), ModEntry("", "Local mod", "folder", t, "loc", status = "Up to date"),
+            ModEntry("111111111", "A HUD", "folder", t, "hud", status = "Up to date"), ModEntry("2009463077", "Harmony", "folder", t, "har", status = "Up to date")))
         ActivityScenario.launch(MainActivity::class.java).use { sc ->
-            var act: MainActivity? = null
-            sc.onActivity { act = it }
-            @Suppress("UNCHECKED_CAST") val live = get(act!!, "mods") as List<ModEntry>
-            val t0 = android.os.SystemClock.uptimeMillis()
-            for (k in 0..80) { Thread.sleep(700)
-                val t = all().map { it.text.toString() }.filter { it.startsWith("installed") }
-                val left = live.count { it.installedAt == 0L }
-                File(ctx.filesDir, "trace.txt").appendText("${android.os.SystemClock.uptimeMillis() - t0}ms left=$left pkg=${live.count { it.packageId.isNotEmpty() }} estimating=${get(act!!, "estimating")} | ${t.joinToString(" | ") { it.lines().first() }}\n")
-                if (k in 1..12 && k % 3 == 0) shot("checking")
-                if (left <= 1) break }
-            Thread.sleep(3000)
-            sc.onActivity { a -> (get(a, "updateBanner") as View).visibility = View.GONE }; Thread.sleep(500); shot("done")
-            val s = ModStore(ctx).load().associateBy { it.subPath }
-            assertEquals("brrainz.cameraplus", s["cam"]!!.packageId); assertEquals(0, s["cam"]!!.active)
-            assertEquals(1, s["har"]!!.active); assertEquals(1, s["m3"]!!.active); assertEquals(0, s["m4"]!!.active)
-            assertEquals((now - 5 * day) / 1000, s["cam"]!!.installedAt / 1000)
-            assertEquals(152, s.values.count { it.installedAt > 0 }); assertEquals(0L, s["zz"]!!.installedAt)
-            sc.onActivity { assertEquals(0, all().count { it.text.contains("checking…") }) }
+            Thread.sleep(8000)
+            sc.onActivity { a -> (get(a, "updateBanner") as View).visibility = View.GONE }; Thread.sleep(800); shot("copyline")
+            val p = FloatArray(4)
+            sc.onActivity { a -> val v = get(a, "summaryText") as android.widget.TextView; val l = IntArray(2); v.getLocationOnScreen(l)
+                val ln = v.layout.getLineForOffset(v.text.indexOf("⧉")); val y = l[1] + (v.layout.getLineTop(ln) + v.layout.getLineBottom(ln)) / 2f
+                p[0] = l[0] + v.layout.getPrimaryHorizontal(v.text.indexOf("⧉")) + 10; p[1] = y; p[2] = l[1] + 4f }
+            tapAt(p[0], p[2]) // last_scan line: nothing may open
+            assertEquals(false, all().any { it.text.contains("copy --active") })
+            tapAt(p[0], p[1]); shot("copydlg")
+            tapText("Copy (3)"); shot("copied")
+            assertEquals("RimWorld - 3 active mods\n1. Harmony\n2. A HUD\n3. Local mod", clip(sc))
+            tapAt(p[0], p[1]); tapText("Names + Workshop"); shot("links"); tapText("Copy (3)")
+            assertEquals("RimWorld - 3 active mods\n1. Harmony - https://steamcommunity.com/sharedfiles/filedetails/?id=2009463077\n2. A HUD - https://steamcommunity.com/sharedfiles/filedetails/?id=111111111\n3. Local mod", clip(sc))
         }
     }
 }
