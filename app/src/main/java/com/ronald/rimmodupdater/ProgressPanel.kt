@@ -29,6 +29,9 @@ class ProgressPanel(private val ctx: Context) {
 
     enum class ItemState { PENDING, CURRENT, DONE, FAILED }
 
+    /** Satu mod dalam proses banyak mod. [size] = ukuran item di Workshop (0 = tidak diketahui). */
+    private class Item(val name: String, val size: Long) { @Volatile var state = ItemState.PENDING }
+
     private val density = ctx.resources.displayMetrics.density
     private fun px(v: Int) = (v * density).toInt()
     private val main = Handler(Looper.getMainLooper())
@@ -54,14 +57,38 @@ class ProgressPanel(private val ctx: Context) {
     /** Ringkasan proses yang sedang berjalan (untuk kotak "job" di menu ☰). */
     val jobSummary: String
         get() {
-            val pct = fraction?.let { " ${(it * 100).toInt()}%" } ?: ""
+            val pct = (if (batch) totalFraction() else fraction)?.let { " ${(it * 100).toInt()}%" } ?: ""
             return listOf(caption, "$title · $badge$pct").filter { it.isNotBlank() && it != " · " }.joinToString("\n> ")
         }
     @Volatile private var stats: List<Pair<String, String>> = emptyList()
     @Volatile private var detail = ""
-    @Volatile private var items: List<Pair<String, ItemState>> = emptyList()
+    @Volatile private var items: List<Item> = emptyList()
+    @Volatile private var batchTitle = ""
+    /** Kemajuan mod yang sedang diproses: download 0..75%, menyalin 75..100%. Tidak pernah mundur. */
+    @Volatile private var part = 0f
+    @Volatile private var copyPhase = false
+    private val batch get() = items.size > 1
     private val lines = ArrayDeque<CharSequence>()
-    private val maxLines = 8
+    @Volatile private var maxLines = 8
+
+    /** Persen semua mod, menurut ukurannya. Mod tanpa ukuran dihitung sebesar rata-rata. */
+    private fun totalFraction(): Float {
+        val l = items
+        if (l.isEmpty()) return 0f
+        val known = l.filter { it.size > 0 }
+        val avg = if (known.isEmpty()) 1.0 else known.sumOf { it.size }.toDouble() / known.size
+        fun w(i: Item) = if (i.size > 0) i.size.toDouble() else avg
+        val done = l.sumOf { i ->
+            when (i.state) {
+                ItemState.DONE, ItemState.FAILED -> w(i)
+                ItemState.CURRENT -> w(i) * part
+                ItemState.PENDING -> 0.0
+            }
+        }
+        return (done / l.sumOf { w(it) }).toFloat().coerceIn(0f, 1f)
+    }
+
+    private fun fmtMb(b: Long) = if (b >= 1024L * 1024 * 1024) String.format(Locale.US, "%.2f GB", b / 1073741824.0) else String.format(Locale.US, "%.1f MB", b / 1048576.0)
 
     // efek mengetik: baris baru masuk antrean lalu "diketik" huruf per huruf
     private val queue = ArrayDeque<CharSequence>()
@@ -102,7 +129,7 @@ class ProgressPanel(private val ctx: Context) {
     /** Jumlah kegagalan yang tidak tercatat di [items]; aborted = proses berhenti di tengah. */
     @Volatile private var fails = 0
     @Volatile private var aborted = false
-    private val failedCount get() = fails + items.count { it.second == ItemState.FAILED }
+    private val failedCount get() = fails + items.count { it.state == ItemState.FAILED }
     private val trouble get() = aborted || failedCount > 0
 
     /** Tombol LOG di dalam kotak. */
@@ -148,6 +175,27 @@ class ProgressPanel(private val ctx: Context) {
     private val termTitle: TextView
     private val termText: TextView
     private val listView: TextView
+    private val totalBox: LinearLayout
+    private val totalText: TextView
+    private val totalPct: TextView
+    private val totalBar: LinearProgressIndicator
+    private val rows = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+    private val rowViews = ArrayList<Pair<TextView, TextView>>()
+    private val rowStates = ArrayList<String>()
+    private val scroll: ListScroll
+    private var rowsFor: List<Item>? = null
+    private var followed = -1
+
+    /** Daftar mod yang bisa digeser, setinggi paling banyak [maxH]. */
+    private class ListScroll(ctx: Context) : android.widget.ScrollView(ctx) {
+        var maxH = 0
+        var lastTouch = 0L
+        override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+            lastTouch = android.os.SystemClock.uptimeMillis()
+            return super.dispatchTouchEvent(ev)
+        }
+        override fun onMeasure(w: Int, h: Int) = super.onMeasure(w, MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST))
+    }
 
     init {
         // --- kapsul: cincin, nama mod, keterangan, garis progres
@@ -180,6 +228,38 @@ class ProgressPanel(private val ctx: Context) {
             setIndicatorColor(okGreen)
             trackColor = Color.parseColor("#0F3D24")
         }
+        // --- semua mod: hanya tampil kalau lebih dari satu
+        totalText = TextView(ctx).apply {
+            textSize = 11.5f
+            setTextColor(cText)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        totalPct = TextView(ctx).apply {
+            textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(okGreen)
+            setPadding(px(8), 0, 0, 0)
+        }
+        totalBar = LinearProgressIndicator(ctx).apply {
+            max = 1000
+            trackThickness = px(6)
+            trackCornerRadius = px(3)
+            setIndicatorColor(okGreen)
+            trackColor = Color.parseColor("#0F3D24")
+        }
+        totalBox = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            addView(LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, px(7), 0, px(4))
+                addView(totalText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                addView(totalPct)
+            })
+            addView(totalBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
         val row = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -195,6 +275,7 @@ class ProgressPanel(private val ctx: Context) {
                 })
                 addView(captionView)
                 addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                addView(totalBox)
             }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = px(13) })
         }
         view = LinearLayout(ctx).apply {
@@ -324,6 +405,15 @@ class ProgressPanel(private val ctx: Context) {
             addView(log)
         })
 
+        rows.setOnClickListener { toggle() }
+        scroll = ListScroll(ctx).apply {
+            visibility = View.GONE
+            isScrollbarFadingEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(rows, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        view.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = px(6) })
+
         island = IslandView(ctx, row, view)
         // pilihan terakhir (terbuka / kecil) diingat; bawaan terbuka
         val prefs = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -342,6 +432,10 @@ class ProgressPanel(private val ctx: Context) {
         stats = emptyList()
         detail = ""
         items = emptyList()
+        batchTitle = ""
+        part = 0f
+        copyPhase = false
+        setLines(8)
         fails = 0
         aborted = false
         main.post {
@@ -375,9 +469,41 @@ class ProgressPanel(private val ctx: Context) {
     fun title(s: String) { title = s; invalidate() }
     fun badge(s: String) { badge = s; invalidate() }
     fun detail(s: String) { detail = s; invalidate() }
-    fun fraction(f: Float?) { fraction = f?.coerceIn(0f, 1f); invalidate() }
+    fun fraction(f: Float?) {
+        fraction = f?.coerceIn(0f, 1f)
+        if (f != null && batch) part = maxOf(part, if (copyPhase) 0.75f + 0.25f * f.coerceIn(0f, 1f) else 0.75f * f.coerceIn(0f, 1f))
+        invalidate()
+    }
     fun stats(vararg s: Pair<String, String>) { stats = s.toList(); invalidate() }
-    fun items(list: List<Pair<String, ItemState>>) { items = list; invalidate() }
+
+    /** Daftar mod yang akan diproses: nama + ukuran. [title] = judul notifikasi, mis. "Updating 9 mods". */
+    fun items(title: String, list: List<Pair<String, Long>>) {
+        batchTitle = title
+        items = list.map { Item(it.first, it.second) }
+        setLines(if (list.size > 6) 4 else 8)
+        invalidate()
+    }
+
+    /** Mulai mod ke-[i]: angka milik mod sebelumnya dikosongkan. */
+    fun begin(i: Int) {
+        items.getOrNull(i)?.state = ItemState.CURRENT
+        part = 0f
+        copyPhase = false
+        fraction = 0f
+        stats = emptyList()
+        detail = ""
+        invalidate()
+    }
+
+    /** Download selesai, file mulai disalin. */
+    fun copying() { copyPhase = true }
+
+    fun end(i: Int, ok: Boolean) { items.getOrNull(i)?.state = if (ok) ItemState.DONE else ItemState.FAILED; invalidate() }
+
+    private fun setLines(n: Int) {
+        maxLines = n
+        main.post { termText.minLines = n; termText.maxLines = n }
+    }
 
     /** Tambah baris ke terminal. [ok] = teks hijau terang di akhir baris (misal "OK", "✓"). */
     fun log(tag: String, msg: String, ok: String? = null, error: Boolean = false) {
@@ -448,10 +574,24 @@ class ProgressPanel(private val ctx: Context) {
             if (detail.isNotBlank()) append("\n" + detail)
         }.trim()
         JobState.fraction = fraction
+        val all = items
+        val finished = all.count { it.state == ItemState.DONE || it.state == ItemState.FAILED }
+        val running = batch && finished < all.size
+        val total = if (batch) totalFraction() else 0f
+        val totalPctText = "${(total * 100).toInt()}%"
+        val nth = (finished + 1).coerceAtMost(all.size)
+        if (running) {
+            val rest = JobState.text
+            JobState.title = batchTitle
+            JobState.text = "$totalPctText · " + tr("$nth dari ${all.size}", "$nth of ${all.size}") + " · $title\n$rest"
+            JobState.fraction = total
+        }
         titleView.text = title
         // keterangan kapsul: "UPDATE · 2 OF 3 · 3.2 MB/s", ditambah jumlah yang gagal
         val speed = stats.firstOrNull { it.first.endsWith("/s") }?.first
-        val sub = SpannableStringBuilder(listOf(caption, speed ?: badge.takeIf { !caption.endsWith(it) }.orEmpty())
+        val cur = all.firstOrNull { it.state == ItemState.CURRENT }
+        val head = if (running && cur != null) listOfNotNull(tr("mod ini", "this mod"), cur.size.takeIf { it > 0 }?.let { fmtMb(it) }).joinToString(" · ") else caption
+        val sub = SpannableStringBuilder(listOf(head, speed ?: badge.takeIf { !caption.endsWith(it) }.orEmpty())
             .filter { it.isNotBlank() }.joinToString(" · "))
         val bad = failedCount
         if (bad > 0) {
@@ -464,8 +604,24 @@ class ProgressPanel(private val ctx: Context) {
         captionView.text = sub
         captionView.visibility = if (sub.isEmpty()) View.GONE else View.VISIBLE
         ring.alert = trouble
-        ring.fraction = fraction
-        bar.setIndicatorColor(if (trouble) failRed else okGreen)
+        ring.fraction = if (batch) total else fraction
+        ring.label = if (running) totalPctText else null
+        bar.setIndicatorColor(if (batch) cMuted else if (trouble) failRed else okGreen)
+        bar.trackThickness = px(if (batch) 3 else 4)
+        totalBox.visibility = if (batch) View.VISIBLE else View.GONE
+        ring.layoutParams.let { lp -> val d = px(if (batch) 46 else 38); if (lp.width != d) { lp.width = d; lp.height = d; ring.requestLayout() } }
+        if (batch) {
+            val sum = all.sumOf { it.size }
+            val mb = if (sum <= 0) "" else if (!running) " · ${fmtMb(sum)}" else {
+                val got = all.sumOf { if (it.state == ItemState.DONE || it.state == ItemState.FAILED) it.size else if (it.state == ItemState.CURRENT) (it.size * part).toLong() else 0L }
+                " · " + tr("${fmtMb(got)} dari ${fmtMb(sum)}", "${fmtMb(got).substringBefore(' ').takeIf { fmtMb(got).endsWith(fmtMb(sum).takeLast(2)) } ?: fmtMb(got)} of ${fmtMb(sum)}")
+            }
+            totalText.text = tr("SEMUA · $nth dari ${all.size} mod", "ALL · $nth of ${all.size} mods") + mb
+            totalPct.text = totalPctText
+            totalPct.setTextColor(if (trouble) failRed else okGreen)
+            totalBar.setIndicatorColor(if (trouble) failRed else okGreen)
+            totalBar.setProgressCompat((total * 1000).toInt(), true)
+        }
         pctView.setTextColor(if (trouble) failRed else okGreen)
 
         val f = fraction
@@ -503,34 +659,84 @@ class ProgressPanel(private val ctx: Context) {
 
         renderTerm()
 
-        val list = items
-        if (list.isEmpty()) {
-            listView.visibility = View.INVISIBLE   // tombol LOG tetap di kanan
-        } else {
-            listView.visibility = View.VISIBLE
-            val sb = SpannableStringBuilder()
-            list.forEachIndexed { i, (name, state) ->
-                if (i > 0) sb.append("    ")
-                val start = sb.length
-                when (state) {
-                    ItemState.DONE -> {
-                        sb.append("✓\u00A0$name")
-                        sb.setSpan(ForegroundColorSpan(okGreen), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        sb.setSpan(StyleSpan(Typeface.BOLD), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    }
-                    ItemState.CURRENT -> {
-                        sb.append("●\u00A0$name")
-                        sb.setSpan(ForegroundColorSpan(cText), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        sb.setSpan(StyleSpan(Typeface.BOLD), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    }
-                    ItemState.FAILED -> {
-                        sb.append("✗\u00A0$name")
-                        sb.setSpan(ForegroundColorSpan(failRed), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    }
-                    ItemState.PENDING -> sb.append("○\u00A0$name")
+        renderList(all)
+    }
+
+    private fun mark(s: ItemState) = when (s) { ItemState.DONE -> "✓"; ItemState.FAILED -> "✗"; ItemState.CURRENT -> "●"; ItemState.PENDING -> "○" }
+
+    private fun colorOf(s: ItemState) = when (s) { ItemState.DONE -> okGreen; ItemState.FAILED -> failRed; ItemState.CURRENT -> cText; ItemState.PENDING -> cMuted }
+
+    /** Satu mod: namanya saja di samping LOG. Lebih dari satu: ringkasan di samping LOG + daftar yang bisa digeser. */
+    private fun renderList(list: List<Item>) {
+        scroll.visibility = if (batch) View.VISIBLE else View.GONE
+        listView.visibility = if (list.isEmpty()) View.INVISIBLE else View.VISIBLE // tombol LOG tetap di kanan
+        if (list.isEmpty()) return
+        if (!batch) {
+            val it = list[0]
+            listView.text = "${mark(it.state)}\u00A0${it.name}"
+            listView.setTextColor(colorOf(it.state))
+            return
+        }
+        val done = list.count { it.state == ItemState.DONE }
+        val bad = list.count { it.state == ItemState.FAILED }
+        val left = list.size - done - bad
+        listView.setTextColor(cText)
+        listView.text = listOfNotNull(tr("✓ $done selesai", "✓ $done done"), if (bad > 0) tr("✗ $bad gagal", "✗ $bad failed") else null,
+            if (left > 0) tr("○ $left tersisa", "○ $left left") else null).joinToString(" · ")
+
+        if (rowsFor !== list) {
+            rowsFor = list
+            followed = -1
+            rows.removeAllViews()
+            rowViews.clear()
+            rowStates.clear()
+            val screen = ctx.resources.configuration.screenHeightDp
+            scroll.maxH = px((screen - 500).coerceIn(110, 300))
+            scroll.scrollTo(0, 0)
+            list.forEach { item ->
+                val name = TextView(ctx).apply {
+                    textSize = 12.5f
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
                 }
+                val info = TextView(ctx).apply { textSize = 11f; setPadding(px(8), 0, px(8), 0) }
+                rowViews += name to info
+                rowStates += ""
+                rows.addView(LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(px(6), px(5), 0, px(5))
+                    addView(name, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    addView(info)
+                })
             }
-            listView.text = sb
+        }
+        // hanya baris yang berubah yang digambar ulang
+        list.forEachIndexed { i, item ->
+            val info = when (item.state) {
+                ItemState.FAILED -> tr("gagal", "failed")
+                ItemState.CURRENT -> "${((fraction ?: 0f) * 100).toInt()}%"
+                else -> if (item.size > 0) fmtMb(item.size) else ""
+            }
+            val key = item.state.name + info
+            if (rowStates[i] == key) return@forEachIndexed
+            rowStates[i] = key
+            val (n, v) = rowViews[i]
+            val now = item.state == ItemState.CURRENT
+            n.text = "${mark(item.state)}  ${item.name}"
+            v.text = info
+            n.setTextColor(colorOf(item.state)); v.setTextColor(colorOf(item.state))
+            n.typeface = Typeface.create(v.typeface, if (now) Typeface.BOLD else Typeface.NORMAL)
+            (n.parent as View).background = if (!now) null else GradientDrawable().apply { setColor(Color.parseColor("#0A2415")); cornerRadius = px(6).toFloat() }
+        }
+        // ikuti mod yang sedang diproses, kecuali daftarnya baru saja digeser sendiri
+        val at = list.indexOfFirst { it.state == ItemState.CURRENT }
+        if (at >= 0 && at != followed && android.os.SystemClock.uptimeMillis() - scroll.lastTouch > 5000) {
+            val r = rows.getChildAt(at)
+            if (r.height > 0) {
+                followed = at
+                scroll.smoothScrollTo(0, (r.top - r.height * 2).coerceAtLeast(0))
+            }
         }
     }
 }

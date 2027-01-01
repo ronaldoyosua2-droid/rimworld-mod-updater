@@ -247,6 +247,15 @@ class RingView(ctx: Context) : View(ctx) {
     var fraction: Float? = null
         set(v) { field = v; invalidate() }
 
+    /** Persen total di tengah cincin (pengganti panah); null = panah. */
+    var label: String? = null
+        set(v) { if (field != v) { field = v; invalidate() } }
+    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = android.graphics.Typeface.DEFAULT_BOLD
+        color = Color.parseColor("#C9FFE0")
+    }
+
     /** Ada yang gagal selama proses berjalan. */
     var alert = false
         set(v) { if (field != v) { field = v; invalidate() } }
@@ -301,6 +310,11 @@ class RingView(ctx: Context) : View(ctx) {
             drawn += (f - drawn) * 0.18f
             if (kotlin.math.abs(f - drawn) > 0.003f) postInvalidateOnAnimation() else drawn = f
             canvas.drawArc(oval, -90f, 360f * drawn, false, line)
+        }
+        label?.let {
+            text.textSize = width * 0.27f
+            canvas.drawText(it, c, c - (text.ascent() + text.descent()) / 2f, text)
+            return
         }
         // panah turun
         line.strokeWidth = 2f * density

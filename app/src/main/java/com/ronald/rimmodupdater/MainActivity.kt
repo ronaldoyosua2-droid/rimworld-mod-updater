@@ -4005,20 +4005,18 @@ class MainActivity : AppCompatActivity() {
                 panel.aborted(); setBusy(false); return@job
             }
             var ok = 0
-            val states = list.map { (it.title ?: it.id) to ProgressPanel.ItemState.PENDING }.toMutableList()
+            panel.items(tr("Memasang ${list.size} mod", "Installing ${list.size} mods"), list.map { (it.title ?: it.id) to it.fileSize })
             list.forEachIndexed { i, d ->
                 val name = d.title ?: d.id
-                states[i] = name to ProgressPanel.ItemState.CURRENT
-                panel.items(states.toList())
+                panel.begin(i)
                 panel.caption("INSTALL · ${i + 1} OF ${list.size}")
                 panel.title(name)
                 AppLog.i("Install ${d.id} ($name) ke $rootUri [${i + 1}/${list.size}]")
                 // pengaman: koleksi tidak pernah di-download langsung (memori habis → crash)
                 val isCollection = WorkshopApi.hasNoContent(d)
                 if (isCollection) {
-                    states[i] = name to ProgressPanel.ItemState.FAILED
+                    panel.end(i, false)
                     panel.log("SKIP", tr("$name adalah koleksi: pasang lewat [+] INSTALL", "$name is a collection: install it via [+] INSTALL"), error = true)
-                    panel.items(states.toList())
                     return@forEachIndexed
                 }
                 val tmp = ModEntry(workshopId = d.id, name = name, sourceType = "none", game = game.key,
@@ -4049,16 +4047,15 @@ class MainActivity : AppCompatActivity() {
                         ))
                     }
                     ok++
-                    states[i] = name to ProgressPanel.ItemState.DONE
+                    panel.end(i, true)
                     panel.log("DONE", "$name → ${written.joinToString()}", "✓")
                 } catch (e: Exception) {
                     AppLog.e("Install ${d.id} gagal" + if (SteamManager.anonymous) " (anonymous)" else "", e)
                     if (e is kotlinx.coroutines.CancellationException) throw e
                     if (SteamManager.anonymous && e !is SteamManager.CollectionException) toast(tr("Install gagal dalam mode anonymous. Tekan LOGIN lalu coba lagi.", "Install failed in anonymous mode. Tap LOGIN and try again."))
-                    states[i] = name to ProgressPanel.ItemState.FAILED
+                    panel.end(i, false)
                     panel.log("FAIL", "$name: ${e.message}", error = true)
                 }
-                panel.items(states.toList())
                 store.save(mods)
                 runOnUiThread { renderList() }
             }
@@ -4386,10 +4383,9 @@ class MainActivity : AppCompatActivity() {
             var ok = 0
             val total = list.sumOf { it.remoteSize }
             if (total > 0) AppLog.i("Update ${list.size} mod, total ${fmtSize(total)}")
-            val states = list.map { it.displayName to ProgressPanel.ItemState.PENDING }.toMutableList()
+            panel.items(tr("Mengupdate ${list.size} mod", "Updating ${list.size} mods"), list.map { it.displayName to it.remoteSize })
             list.forEachIndexed { i, m ->
-                states[i] = m.displayName to ProgressPanel.ItemState.CURRENT
-                panel.items(states.toList())
+                panel.begin(i)
                 panel.caption(tr("UPDATE MOD · ${i + 1} DARI ${list.size}", "UPDATE · ${i + 1} OF ${list.size}"))
                 panel.title(m.displayName)
                 panel.badge("DOWNLOAD")
@@ -4401,20 +4397,19 @@ class MainActivity : AppCompatActivity() {
                     // mod dari LINK/ID: setelah terpasang dicatat sebagai mod folder (supaya tidak muncul dobel)
                     if (wasLink && written.isNotEmpty()) store.outputFor(game.key)?.let { root -> linkToFolder(m, root, written) }
                     ok++
-                    states[i] = m.displayName to ProgressPanel.ItemState.DONE
+                    panel.end(i, true)
                     panel.log("DONE", m.displayName, "✓")
                 } catch (e: SteamManager.LoginRequired) {
                     m.status = tr("Gagal: perlu login Steam lagi", "Failed: Steam login needed again")
-                    states[i] = m.displayName to ProgressPanel.ItemState.FAILED
+                    panel.end(i, false)
                     panel.log("FAIL", tr("${m.displayName}: perlu login lagi", "${m.displayName}: login needed again"), error = true)
                 } catch (e: Exception) {
                     AppLog.e("Update ${m.workshopId} (${m.displayName}) gagal", e)
                     val hint = if (SteamManager.anonymous) tr(" · mode anonymous mungkin ditolak, tekan LOGIN lalu coba lagi", " · anonymous mode may be refused, tap LOGIN and try again") else ""
                     m.status = tr("Gagal: ${e.message ?: e.javaClass.simpleName}", "Failed: ${e.message ?: e.javaClass.simpleName}") + hint
-                    states[i] = m.displayName to ProgressPanel.ItemState.FAILED
+                    panel.end(i, false)
                     panel.log("FAIL", "${m.displayName}: ${e.message}", error = true)
                 }
-                panel.items(states.toList())
                 store.save(mods)
                 runOnUiThread { renderList() }
             }
@@ -4562,6 +4557,7 @@ class MainActivity : AppCompatActivity() {
             )
             val dlSecs = (System.currentTimeMillis() - t0) / 1000
             panel.badge(tr("MENYALIN", "COPYING"))
+            panel.copying()
             onFraction(0f)
             val copyTotal = ModFiles.downloadedFiles(work).size
             m.lastUpdatedFiles = copyTotal

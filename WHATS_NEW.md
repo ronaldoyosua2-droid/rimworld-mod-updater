@@ -1,7 +1,7 @@
 ### ✨ New
-- 🔀 **Choose which RimWorld to manage** — the new **instance** line shows the RimWorld in use, including cloned apps like RimDroid Clone. Tap it to switch, or press **[+] ADD** to add another one.
-- 📂 Mods, updates, installs, ACTIVE/OFF and local_mods all follow that choice. Each RimWorld keeps its own mod list.
-- 🏠 **Your own mods in local_mods now show ACTIVE or OFF.** They are also counted on the active line and included when you copy the active list, marked **(local)**.
+- 📊 **Total progress when updating or installing several mods** — a second bar, **ALL**, shows the percentage for every mod together, with how many are done and the size. The ring and the notification show it too, so you can follow along from another app.
+- 📜 **The mod list in the progress box now scrolls**, one mod per line with its size. It follows the current mod by itself, and a summary shows how many are done, failed and left.
 
 ### 🐛 Fixed
-- 📁 Picking another RimWorld folder was silently ignored, so mods kept going to the old one. local_mods now also says where each mod is installed.
+- 🖥️ With many mods the progress box ran off the screen and hid the LOG button.
+- 🔄 Each mod now starts at 0% instead of showing the 100% of the one before it.
