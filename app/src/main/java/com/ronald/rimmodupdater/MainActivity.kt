@@ -265,6 +265,9 @@ class MainActivity : AppCompatActivity() {
                     toast(tr("Folder Kenshi disimpan", "Kenshi folder saved"))
                     then?.invoke()
                 }
+            } else if (game == Game.RIMWORLD && isOtherInstance(uri)) {
+                // folder RimWorld lain (mis. RimDroid clone): semuanya pindah ke sana, bukan hanya folder hasil
+                addInstance(uri, then)
             } else {
                 store.setOutputFor(game.key, uri.toString())
                 toast(tr("Folder hasil disimpan", "Output folder saved"))
@@ -300,6 +303,7 @@ class MainActivity : AppCompatActivity() {
         }
         game = Game.of(store.currentGame)
         SteamManager.appId = game.appId
+        setupInstances()
         buildUi()
         refreshSteamStatus()
         renderList()
@@ -386,6 +390,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var titleView: TextView
     private lateinit var subtitleView: TextView
     private lateinit var targetLabel: TextView
+    private lateinit var instanceLabel: TextView
+    private lateinit var instanceRow: View
     private lateinit var gameList: LinearLayout
     private lateinit var drawerFooter: TextView
     private lateinit var headerReveal: ScanReveal
@@ -439,6 +445,22 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { drawer.openDrawer(Gravity.START) }
         }
 
+        instanceLabel = term("", 12f, Hx.BRIGHT, bold = true).apply {
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+            gravity = Gravity.END
+        }
+        instanceRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(px(10), px(9), px(10), px(9))
+            background = boxBg(0x0F39FF88, Hx.DIM)
+            addView(term("> instance: ", 12f, Hx.GREEN))
+            addView(instanceLabel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(term("  ▾", 12f, Hx.GREEN))
+            setOnClickListener { showInstances() }
+        }
+
         steamStatus = term("", 11.5f, Hx.DIM)
         steamButton = button("LOGIN", small = true) { onSteamButton() }
         val steamRow = LinearLayout(this).apply {
@@ -490,6 +512,9 @@ class MainActivity : AppCompatActivity() {
                 })
                 addView(target, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     topMargin = px(12)
+                })
+                addView(instanceRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = px(6)
                 })
                 addView(steamRow)
                 // ringkasan last_scan / last_update: teks biasa, tanpa kotak (hemat layar)
@@ -1526,6 +1551,8 @@ class MainActivity : AppCompatActivity() {
     /** Ringkasan last_scan / last_update untuk game yang dipilih. */
     private fun renderSummary() {
         if (!::summaryText.isInitialized) return
+        instanceRow.visibility = if (game == Game.RIMWORLD) View.VISIBLE else View.GONE
+        if (game == Game.RIMWORLD) instanceLabel.text = currentInstance()?.let { Instances.label(this, it.mods) } ?: tr("ketuk untuk pilih", "tap to choose")
         val (scanT, scanN) = store.lastScan(game.key)
         val (updT, updN) = store.lastUpdate(game.key)
         val sb = android.text.SpannableStringBuilder()
@@ -1540,11 +1567,15 @@ class MainActivity : AppCompatActivity() {
                 sb.append(hl("> active     : ", tr("belum diketahui, ketuk untuk atur", "unknown, tap to set up"), ""))
                 sb.setSpan(android.text.style.ForegroundColorSpan(Hx.AMBER), a + 15, sb.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             } else {
-                val off = local.count { it.active == ActiveMods.OFF }
-                val lost = local.count { it.active == ActiveMods.UNKNOWN }
-                sb.append(hl("> active     : ", tr("${local.count { it.active == ActiveMods.ON }} dari ${local.size} mod", "${local.count { it.active == ActiveMods.ON }} of ${local.size} mods"),
-                    " · $off off" + if (lost > 0) " · $lost ?" else ""))
-                if (local.any { it.active == ActiveMods.ON }) {
+                // mod local_mods yang terpasang ikut dihitung
+                val own = if (game == Game.RIMWORLD) localActive.values.toList() else emptyList()
+                val states = local.map { it.active } + own
+                val on = states.count { it == ActiveMods.ON }
+                val off = states.count { it == ActiveMods.OFF }
+                val lost = states.count { it == ActiveMods.UNKNOWN }
+                sb.append(hl("> active     : ", tr("$on dari ${states.size} mod", "$on of ${states.size} mods"),
+                    " · $off off" + (if (lost > 0) " · $lost ?" else "") + if (own.isNotEmpty()) " · ${own.size} local" else ""))
+                if (on > 0) {
                     sb.append("  ")
                     val a = sb.length
                     sb.append("⧉")
@@ -1699,6 +1730,12 @@ class MainActivity : AppCompatActivity() {
         else -> 2
     }
 
+    private fun activeBadge(on: Boolean): View = term(if (on) "● ACTIVE" else "○ OFF", 9f, if (on) Hx.ON_GREEN else Hx.OFF, bold = true).apply {
+        setPadding(px(7), px(2), px(7), px(2))
+        background = boxBg(if (on) Hx.GREEN else 0x00000000, if (on) Hx.GREEN else Hx.OFF, 9)
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = px(6); topMargin = px(1) }
+    }
+
     private fun modCard(m: ModEntry): ScanReveal {
         val hidden = StatusKind.isHidden(m.status)
         val private = isPrivateMod(m)
@@ -1735,11 +1772,7 @@ class MainActivity : AppCompatActivity() {
         box.addView(if (m.active == ActiveMods.UNKNOWN) title else LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            val on = m.active == ActiveMods.ON
-            addView(term(if (on) "● ACTIVE" else "○ OFF", 9f, if (on) Hx.ON_GREEN else Hx.OFF, bold = true).apply {
-                setPadding(px(7), px(2), px(7), px(2))
-                background = boxBg(if (on) Hx.GREEN else 0x00000000, if (on) Hx.GREEN else Hx.OFF, 9)
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = px(6); topMargin = px(1) })
+            addView(activeBadge(m.active == ActiveMods.ON))
         })
         val src = when (m.sourceType) {
             "folder" -> "folder"
@@ -1918,7 +1951,9 @@ class MainActivity : AppCompatActivity() {
                 val v = records.associate { r -> r.packageId to (try { LocalMods.versions(this@MainActivity, r.packageId).size } catch (_: Exception) { 0 }) }
                 f.orEmpty() to v
             }
+            refreshActive()
             if (isFinishing) return@launch
+            val where = currentInstance()?.let { Instances.label(this@MainActivity, it.mods) } ?: "Mods"
             localDialog?.dismiss()
             val body = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -1941,10 +1976,15 @@ class MainActivity : AppCompatActivity() {
                         t.append("  📁 LOCAL")
                         t.setSpan(android.text.style.ForegroundColorSpan(Hx.BLUE), a, t.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                         t.setSpan(android.text.style.RelativeSizeSpan(0.7f), a, t.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        addView(term(t, 13f, Hx.BRIGHT, bold = true))
+                        val state = localActive[r.packageId]?.takeIf { here && it != ActiveMods.UNKNOWN }
+                        addView(LinearLayout(this@MainActivity).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            addView(term(t, 13f, Hx.BRIGHT, bold = true), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                            if (state != null) addView(activeBadge(state == ActiveMods.ON))
+                        })
                         addView(term("${r.packageId} · v${r.version}", 10.5f, Hx.DIM))
                         addView(term(tr("dipasang: ", "installed: ") + dateFmt.format(Date(r.installedAt)) + " · ${r.folder}", 10.5f, Hx.DIM))
-                        addView(term(if (here) tr("✓ terpasang di Mods", "✓ installed in Mods") else tr("⚠ folder tidak ada di Mods", "⚠ folder missing from Mods"), 11f, if (here) Hx.GREEN else Hx.AMBER, bold = true))
+                        addView(term(if (here) tr("✓ terpasang di $where", "✓ installed in $where") else tr("⚠ belum ada di $where", "⚠ missing from $where"), 11f, if (here) Hx.GREEN else Hx.AMBER, bold = true))
                         addView(LinearLayout(this@MainActivity).apply {
                             orientation = LinearLayout.HORIZONTAL
                             setPadding(0, px(6), 0, 0)
@@ -2354,6 +2394,199 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ------------------------------------------------------------------ instance RimWorld (asli / clone)
+
+    private fun currentInstance(): RimInstance? = store.instanceId.takeIf { it.isNotEmpty() }?.let { id -> store.instances().firstOrNull { it.id == id } }
+
+    /** Folder [uri] ada di instance RimWorld lain dari yang sedang dipakai. */
+    private fun isOtherInstance(uri: Uri): Boolean {
+        val k = Instances.strictKey(uri) ?: return false
+        return currentInstance()?.let { Instances.key(Uri.parse(it.mods)) } != k
+    }
+
+    /** Sekali saja: daftar mod RimWorld dari build lama dibagi per instance (folder yang tercampur dipisah). */
+    private fun setupInstances() {
+        if (store.instances().isNotEmpty()) return
+        val g = Game.RIMWORLD.key
+        val folders = mods.filter { it.game == g && it.sourceType == "folder" && it.sourceUri != null && it.subPath.isNotBlank() }
+        val main = folders.groupingBy { it.sourceUri!! }.eachCount().maxByOrNull { it.value }?.key ?: return
+        val mainKey = Instances.key(Uri.parse(main))
+        fun keyOf(u: String?) = u?.let { Instances.strictKey(Uri.parse(it)) }
+        val active = store.activeTreeFor(g)
+        val out = store.outputFor(g)
+        val list = mutableListOf(RimInstance("1", main))
+        // mod yang foldernya di instance lain
+        folders.filter { m -> keyOf(m.sourceUri).let { it != null && it != mainKey } }.groupBy { keyOf(it.sourceUri)!! }.forEach { (_, l) ->
+            val i = RimInstance("${list.size + 1}", l.first().sourceUri!!)
+            list += i
+            store.setInstanceMods(i.id, l)
+            mods.removeAll(l.toSet())
+        }
+        // folder hasil yang menunjuk ke instance lain (mis. Mods milik clone) jadi instance sendiri
+        if (keyOf(out) != null && list.none { Instances.key(Uri.parse(it.mods)) == keyOf(out) }) list += RimInstance("${list.size + 1}", out!!)
+        list.forEach { i ->
+            val k = Instances.key(Uri.parse(i.mods))
+            if (active != null && (keyOf(active) == k || keyOf(active) == null && i.id == "1")) i.active = active
+            i.out = if (i.id == "1" && (keyOf(out) == null || keyOf(out) == k)) out else i.mods
+        }
+        store.saveInstances(list, "1")
+        // tanda aktif / folder hasil milik instance lain tidak boleh dipakai di sini
+        if (active != null && list[0].active == null) {
+            store.setActiveTreeFor(g, null)
+            mods.forEach { if (it.game == g) it.active = ActiveMods.UNKNOWN }
+        }
+        list[0].out?.let { store.setOutputFor(g, it) }
+        store.save(mods)
+        AppLog.i("Instance RimWorld: " + list.joinToString { Instances.label(this, it.mods) })
+    }
+
+    private fun addInstance(uri: Uri, then: (() -> Unit)? = null) {
+        if (busy) { toast(tr("Tunggu proses selesai dulu", "Wait for the current task to finish")); return }
+        job {
+            setBusy(true, tr("Membaca folder…", "Reading folder…"))
+            openInstance(uri, then)
+        }
+    }
+
+    /** Pakai instance di folder [uri]; ditambahkan dulu kalau belum ada. Dipanggil saat busy. */
+    private suspend fun openInstance(uri: Uri, then: (() -> Unit)? = null) {
+        val (modsUri, hasActive) = withContext(Dispatchers.IO) {
+            val m = try { Instances.findMods(this@MainActivity, uri) } catch (e: Exception) { AppLog.e("Folder RimWorld gagal dibaca: $uri", e); null }
+            m to (m != null && ActiveMods.read(this@MainActivity, Game.RIMWORLD, uri) != null)
+        }
+        if (modsUri == null) {
+            setBusy(false)
+            CmdDialog(this)
+                .setTitle(tr("Bukan folder RimWorld", "Not a RimWorld folder"))
+                .setMessage(tr("Tidak ada folder Mods di dalamnya.\n\nPilih satu folder instance, misalnya RimDroid Clone → instances → RimWorld-1.7.",
+                    "There is no Mods folder inside.\n\nPick one instance folder, for example RimDroid Clone → instances → RimWorld-1.7."))
+                .setPositiveButton("OK", null).show()
+            return
+        }
+        val list = store.instances().toMutableList()
+        val key = Instances.key(modsUri)
+        val found = list.firstOrNull { Instances.key(Uri.parse(it.mods)) == key }
+        val id = found?.id ?: ((list.mapNotNull { it.id.toIntOrNull() }.maxOrNull() ?: 0) + 1).toString()
+        if (found == null) {
+            list += RimInstance(id, modsUri.toString(), if (hasActive) uri.toString() else null, modsUri.toString())
+            store.saveInstances(list)
+        } else {
+            // dipilih ulang (mis. izinnya hilang, atau supaya daftar aktifnya terbaca): pakai izin folder yang baru
+            val old = found.mods
+            found.mods = modsUri.toString()
+            if (hasActive) found.active = uri.toString()
+            if (found.out == null || found.out == old) found.out = found.mods
+            store.saveInstances(list)
+            val isCur = id == store.instanceId
+            val l = if (isCur) mods.filter { it.game == Game.RIMWORLD.key } else store.instanceMods(id)
+            l.forEach { m -> if (m.sourceType == "folder" && m.subPath.isNotBlank() && m.sourceUri?.let { Instances.key(Uri.parse(it)) } == key) m.sourceUri = found.mods }
+            if (isCur) {
+                if (hasActive) store.setActiveTreeFor(Game.RIMWORLD.key, uri.toString())
+                store.setOutputFor(Game.RIMWORLD.key, found.out!!)
+                store.save(mods)
+            } else if (l.isNotEmpty()) store.setInstanceMods(id, l)
+        }
+        useInstance(id, rescan = true, then = then)
+    }
+
+    /** Pindah ke instance [id] dan baca foldernya. Dipanggil saat busy. */
+    private suspend fun useInstance(id: String, rescan: Boolean = false, then: (() -> Unit)? = null) {
+        val next = store.switchInstance(mods.toList(), id)
+        if (next !== mods) { mods.clear(); mods.addAll(next) }
+        localActive = emptyMap()
+        val inst = currentInstance() ?: return setBusy(false)
+        AppLog.i("Instance RimWorld dipakai: ${Instances.label(this, inst.mods)} · ${inst.mods}")
+        animateList = true
+        renderList()
+        try {
+            if (rescan || visible.none { it.sourceType == "folder" }) {
+                val found = withContext(Dispatchers.IO) { ModFiles.scanTree(this@MainActivity, Uri.parse(inst.mods)) }
+                found.forEach {
+                    upsert(ModEntry(
+                        workshopId = it.workshopId ?: "",
+                        name = it.name,
+                        sourceType = "folder",
+                        sourceUri = inst.mods,
+                        subPath = it.subPath,
+                        localTime = it.localTime,
+                        status = if (it.workshopId == null) tr("ID Workshop tidak ketemu, tekan Ubah ID", "Workshop ID not found, tap EDIT ID") else tr("Belum dicek", "Not checked"),
+                        game = Game.RIMWORLD.key,
+                    ))
+                }
+                store.save(mods)
+                toast(tr("${found.size} mod terbaca di ${Instances.label(this, inst.mods)}", "${found.size} mods found in ${Instances.label(this, inst.mods)}"))
+            } else rescanFolders()
+            refreshActive()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLog.e("Gagal membaca folder ${inst.mods}", e)
+            toast(tr("Gagal membaca folder: ${e.message}", "Couldn't read folder: ${e.message}"))
+        }
+        setBusy(false)
+        if (then != null) then()
+        else if (visible.any { StatusKind.isUnchecked(it.status) }) checkUpdates()
+    }
+
+    private val pickInstance = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) { persist(uri); addInstance(uri) }
+    }
+
+    private fun showInstances() {
+        if (busy) { toast(tr("Tunggu proses selesai dulu", "Wait for the current task to finish")); return }
+        val list = store.instances()
+        val cur = store.instanceId
+        var sel = cur
+        val opts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val info = list.associate { i ->
+            val l = (if (i.id == cur) visible else store.instanceMods(i.id)).filter { it.sourceType == "folder" }
+            val states = l.map { it.active } + if (i.id == cur) localActive.values else emptyList()
+            i.id to when {
+                l.isEmpty() -> tr("belum dibaca", "not read yet")
+                states.all { it == ActiveMods.UNKNOWN } -> "${states.size} mods"
+                else -> tr("${states.size} mod · ${states.count { it == ActiveMods.ON }} aktif", "${states.size} mods · ${states.count { it == ActiveMods.ON }} active")
+            }
+        }
+        fun render() {
+            opts.removeAllViews()
+            list.forEach { i ->
+                val on = sel == i.id
+                opts.addView(LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = boxBg(if (on) Hx.DARK else 0x00000000, if (on) Hx.GREEN else Hx.DARK, 4)
+                    setPadding(px(9), px(8), px(9), px(8))
+                    addView(term((if (on) "( • ) " else "(   ) ") + Instances.label(this@MainActivity, i.mods), 11f, if (on) Hx.BRIGHT else Hx.GREEN, bold = on))
+                    addView(term(info[i.id].orEmpty(), 9.5f, Hx.DIM).apply { setPadding(px(40), px(2), 0, 0) })
+                    setOnClickListener { sel = i.id; render() }
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = px(6) }
+                })
+            }
+        }
+        render()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(opts)
+            addView(term(tr("Daftar mod, ACTIVE/OFF dan local_mods mengikuti pilihan ini.", "Mods, ACTIVE/OFF and local_mods all follow this choice."), 10f, Hx.DIM).apply { setPadding(0, px(9), 0, 0) })
+        }
+        CmdDialog(this)
+            .setTitle("instance · RIMWORLD")
+            .setView(box)
+            .setNeutralButton(tr("[+] Tambah", "[+] Add")) { _, _ ->
+                Toast.makeText(this, tr("Pilih folder instance, mis. RimDroid Clone → instances → RimWorld-1.7", "Pick the instance folder, e.g. RimDroid Clone → instances → RimWorld-1.7"), Toast.LENGTH_LONG).show()
+                pickInstance.launch(null)
+            }
+            .setNegativeButton(tr("Batal", "Cancel"), null)
+            .apply {
+                if (list.isNotEmpty()) setPositiveButton(tr("Pakai", "Use")) { _, _ ->
+                    if (sel != cur && !busy) job {
+                        setBusy(true, tr("Membaca folder…", "Reading folder…"))
+                        useInstance(sel)
+                    }
+                }
+            }
+            .show()
+    }
+
     private fun addFromFolder(uri: Uri) {
         persist(uri)
         job {
@@ -2364,6 +2597,12 @@ class MainActivity : AppCompatActivity() {
             }
             if (game == Game.KENSHI) {
                 addKenshiFolder(uri)
+                return@job
+            }
+            // folder Mods / instance RimWorld lain (mis. RimDroid clone): daftar terpisah, bukan dicampur
+            val isMods = withContext(Dispatchers.IO) { try { Instances.findMods(this@MainActivity, uri) != null } catch (_: Exception) { false } }
+            if (isMods && (currentInstance() == null || isOtherInstance(uri) || Instances.key(uri) == Instances.key(Uri.parse(currentInstance()!!.mods)))) {
+                openInstance(uri)
                 return@job
             }
             try {
@@ -2862,6 +3101,7 @@ class MainActivity : AppCompatActivity() {
             .mapNotNull { it.sourceUri } +
             // Kenshi: folder Workshop instance juga dibaca walau belum ada mod (mod dari Workshop bawaan KenshiDroid)
             (if (g == Game.KENSHI) listOfNotNull(store.outputFor(g.key), store.extraFor(g.key)) else emptyList())).distinct()
+        val inst = store.instanceId
         var added = 0
         var gone = 0
         val goneText = tr("Gagal: folder mod tidak ada di HP (sudah dicek ulang). Tekan DEL untuk buang dari daftar.",
@@ -2869,6 +3109,7 @@ class MainActivity : AppCompatActivity() {
         for (root in roots) {
             val uri = Uri.parse(root)
             val names = withContext(Dispatchers.IO) { try { ModFiles.subfolderNames(this@MainActivity, uri) } catch (_: Exception) { null } }
+            if (store.instanceId != inst) return 0 to 0 // sudah pindah instance
             if (names.isNullOrEmpty()) continue // izin hilang / tidak terbaca: jangan tandai semuanya hilang
             val known = mods.filter { it.game == g.key && it.sourceType == "folder" && it.sourceUri == root }
             // folder hilang / kembali
@@ -2891,6 +3132,7 @@ class MainActivity : AppCompatActivity() {
                         AppLog.w("Baca ulang folder gagal: ${e.message}"); emptyList()
                     }
                 }
+                if (store.instanceId != inst) return 0 to 0
                 scanned.filter { it.subPath.isNotBlank() && it.subPath.lowercase() !in knownNames }.forEach { sm ->
                     // folder ini hasil download LINK/ID? gabungkan ke entri itu, jangan buat kartu baru
                     val link = sm.workshopId?.takeIf { it.isNotBlank() }?.let { id ->
@@ -2937,19 +3179,29 @@ class MainActivity : AppCompatActivity() {
     /** Tidak satu pun mod folder diketahui aktif / mati (file daftar game belum terbaca). */
     private fun activeUnknown() = visible.none { it.sourceType == "folder" && it.active != ActiveMods.UNKNOWN }
 
+    /** Mod local_mods yang terpasang di instance ini: packageId → aktif / mati / tidak diketahui. */
+    private var localActive: Map<String, Int> = emptyMap()
+
     /** Folder yang mungkin berisi file daftar mod aktif. */
     private fun activeTrees(g: Game): List<String> = (listOfNotNull(store.activeTreeFor(g.key)) + when (g) {
-        Game.RIMWORLD -> listOfNotNull(store.savesFor(g.key))
+        // folder Saves hanya dipakai kalau milik instance yang sama
+        Game.RIMWORLD -> listOfNotNull(store.savesFor(g.key)).filter { s ->
+            val k = Instances.strictKey(Uri.parse(s))
+            val c = currentInstance()?.let { Instances.strictKey(Uri.parse(it.mods)) }
+            k == null || c == null || k == c
+        }
         Game.ZOMBOID -> mods.filter { it.game == g.key && it.sourceType == "folder" }.mapNotNull { it.sourceUri } + listOfNotNull(store.outputFor(g.key))
         Game.KENSHI -> listOfNotNull(store.outputFor(g.key), store.extraFor(g.key))
     }).distinct()
 
     /** Daftar mod untuk ditempel: judul, lalu satu mod bernomor per baris. */
-    private fun activeListText(g: Game, l: List<ModEntry>, links: Boolean): String =
+    private fun activeListText(g: Game, l: List<ActiveItem>, links: Boolean): String =
         tr("${g.title} - ${l.size} mod aktif", "${g.title} - ${l.size} active mods") + l.mapIndexed { i, m ->
-            "\n${i + 1}. ${m.displayName}" +
+            "\n${i + 1}. ${m.name}" + (if (m.local) " (local)" else "") +
                 if (links && m.workshopId.isNotBlank()) " - https://steamcommunity.com/sharedfiles/filedetails/?id=${m.workshopId}" else ""
         }.joinToString("")
+
+    private class ActiveItem(val name: String, val workshopId: String, val local: Boolean, val keys: List<String>)
 
     /** Salin nama semua mod yang aktif, berurutan seperti di file daftar game. */
     private fun copyActive() {
@@ -2959,17 +3211,20 @@ class MainActivity : AppCompatActivity() {
             val order = withContext(Dispatchers.IO) { activeTrees(g).firstNotNullOfOrNull { ActiveMods.read(this@MainActivity, g, Uri.parse(it)) } }
             if (g != game || isFinishing) return@launch
             val pos = order?.withIndex()?.associate { (i, k) -> k to i }.orEmpty()
-            val list = mods.filter { it.game == g.key && it.sourceType == "folder" && it.active == ActiveMods.ON }
-                .sortedWith(compareBy({ m -> ActiveMods.keysOf(g, m).mapNotNull { pos[it] }.minOrNull() ?: Int.MAX_VALUE }, { it.displayName.lowercase() }))
+            val own = if (g == Game.RIMWORLD) LocalMods.load(this@MainActivity).filter { localActive[it.packageId] == ActiveMods.ON } else emptyList()
+            val list = (mods.filter { it.game == g.key && it.sourceType == "folder" && it.active == ActiveMods.ON }
+                .map { ActiveItem(it.displayName, it.workshopId, false, ActiveMods.keysOf(g, it)) } +
+                own.map { ActiveItem(it.name, "", true, listOf(it.packageId)) })
+                .sortedWith(compareBy({ m -> m.keys.mapNotNull { pos[it] }.minOrNull() ?: Int.MAX_VALUE }, { it.name.lowercase() }))
             if (list.isEmpty()) { toast(tr("Tidak ada mod aktif yang terbaca", "No active mods found")); return@launch }
             showCopyActive(g, list, ordered = pos.isNotEmpty())
         }
     }
 
-    private fun showCopyActive(g: Game, list: List<ModEntry>, ordered: Boolean) {
+    private fun showCopyActive(g: Game, list: List<ActiveItem>, ordered: Boolean) {
         var links = false
         val opts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val first = list.first().displayName
+        val first = list.first().name
         fun render() {
             opts.removeAllViews()
             listOf(
@@ -3017,7 +3272,13 @@ class MainActivity : AppCompatActivity() {
         val local = mods.filter { it.game == g.key && it.sourceType == "folder" }
         if (local.isEmpty()) return
         val trees = activeTrees(g)
+        val inst = store.instanceId
+        val own = if (g == Game.RIMWORLD) LocalMods.load(this) else emptyList()
+        val root = installRootUri()
         val need = local.filter { it.sourceUri != null && (g == Game.RIMWORLD && it.packageId.isBlank() || g == Game.ZOMBOID && it.modId.isBlank()) }
+        val ownFolders = if (own.isEmpty() || root == null) emptySet() else withContext(Dispatchers.IO) {
+            try { ModFiles.subfolderNames(this@MainActivity, Uri.parse(root)) } catch (_: Exception) { emptySet() }
+        }
         val (on, ids) = withContext(Dispatchers.IO) {
             val set = trees.firstNotNullOfOrNull { ActiveMods.read(this@MainActivity, g, Uri.parse(it)) }
             set to if (set == null) emptyMap() else need.filter { it.subPath.isNotBlank() }.groupBy { it.sourceUri!! }
@@ -3027,12 +3288,18 @@ class MainActivity : AppCompatActivity() {
                     else ActiveMods.packageIds(this@MainActivity, Uri.parse(root), folders)
                 }
         }
+        if (store.instanceId != inst) return // sudah pindah instance
         need.forEach { m -> ids[m.sourceUri]?.get(m.subPath)?.let { if (g == Game.ZOMBOID) m.modId = it else m.packageId = it } }
         var changed = ids.values.any { it.isNotEmpty() }
         local.forEach { m ->
             val keys = ActiveMods.keysOf(g, m)
             val now = if (on == null || keys.isEmpty()) ActiveMods.UNKNOWN else if (keys.any { it in on }) ActiveMods.ON else ActiveMods.OFF
             if (m.active != now) { m.active = now; changed = true }
+        }
+        if (g == Game.RIMWORLD) {
+            val now = own.filter { LocalMods.isInstalled(ownFolders, it) }
+                .associate { it.packageId to if (on == null) ActiveMods.UNKNOWN else if (it.packageId in on) ActiveMods.ON else ActiveMods.OFF }
+            if (now != localActive) { localActive = now; changed = true }
         }
         if (changed) {
             AppLog.i("Mod aktif ${g.key}: " + if (on == null) "tidak terbaca" else "${local.count { it.active == ActiveMods.ON }} dari ${local.size} (${on.size} di file game)")
@@ -3064,7 +3331,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val pickActive = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) lifecycleScope.launch {
+        if (uri != null && game == Game.RIMWORLD && isOtherInstance(uri)) { persist(uri); addInstance(uri) }
+        else if (uri != null) lifecycleScope.launch {
             val g = game
             val found = withContext(Dispatchers.IO) { ActiveMods.read(this@MainActivity, g, uri) }
             if (found == null) {
@@ -3112,7 +3380,7 @@ class MainActivity : AppCompatActivity() {
     /** Folder tempat mod baru dipasang: folder mod yang sudah dipakai di game ini, atau folder hasil. */
     private fun installRootUri(): String? =
         // Kenshi: selalu folder mods yang disimpan (bukan folder Workshop), sama seperti KenshiDroid
-        (if (game == Game.KENSHI) store.outputFor(game.key) else null) ?:
+        (if (game == Game.KENSHI) store.outputFor(game.key) else if (game == Game.RIMWORLD) currentInstance()?.mods else null) ?:
         mods.filter { it.game == game.key && it.sourceType == "folder" && it.subPath.isNotBlank() && it.sourceUri != null }
             .groupingBy { it.sourceUri!! }.eachCount().maxByOrNull { it.value }?.key
             ?: store.outputFor(game.key)
