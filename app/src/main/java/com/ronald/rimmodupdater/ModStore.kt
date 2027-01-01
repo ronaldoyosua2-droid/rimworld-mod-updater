@@ -164,13 +164,83 @@ class ModStore(context: Context) {
 
     /** Folder berisi file daftar mod aktif, kalau dipilih sendiri (mis. Config RimWorld). */
     fun activeTreeFor(game: String): String? = prefs.getString("activeTree_$game", null)
-    fun setActiveTreeFor(game: String, uri: String) = prefs.edit().putString("activeTree_$game", uri).apply()
+    fun setActiveTreeFor(game: String, uri: String?) = prefs.edit().putString("activeTree_$game", uri).apply()
 
     /** Ringkasan per game: (waktu ms, jumlah mod). */
     fun lastScan(game: String): Pair<Long, Int> = prefs.getLong("lastScan_$game", 0) to prefs.getInt("lastScanN_$game", 0)
     fun setLastScan(game: String, n: Int) = prefs.edit().putLong("lastScan_$game", System.currentTimeMillis()).putInt("lastScanN_$game", n).apply()
     fun lastUpdate(game: String): Pair<Long, Int> = prefs.getLong("lastUpd_$game", 0) to prefs.getInt("lastUpdN_$game", 0)
     fun setLastUpdate(game: String, n: Int) = prefs.edit().putLong("lastUpd_$game", System.currentTimeMillis()).putInt("lastUpdN_$game", n).apply()
+
+    // ---------- instance RimWorld (asli / clone): hanya satu yang dipakai, daftar yang lain disimpan terpisah
+
+    /** Instance RimWorld yang dipakai; "" = belum ada. */
+    val instanceId: String get() = prefs.getString("rwInstance", "") ?: ""
+
+    fun instances(): List<RimInstance> = try {
+        val a = JSONArray(prefs.getString("rwInstances", "[]"))
+        List(a.length()) { i ->
+            val o = a.getJSONObject(i)
+            RimInstance(o.getString("id"), o.getString("mods"), o.optString("active").ifBlank { null }, o.optString("out").ifBlank { null })
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    private fun instancesJson(l: List<RimInstance>) = JSONArray().apply {
+        l.forEach { put(JSONObject().put("id", it.id).put("mods", it.mods).put("active", it.active ?: "").put("out", it.out ?: "")) }
+    }.toString()
+
+    /** Simpan daftar instance; yang sedang dipakai ditentukan [current]. */
+    fun saveInstances(l: List<RimInstance>, current: String = instanceId) =
+        prefs.edit().putString("rwInstances", instancesJson(l)).putString("rwInstance", current).apply()
+
+    /** Daftar mod milik instance yang sedang tidak dipakai. */
+    fun instanceMods(id: String): List<ModEntry> = try {
+        val a = JSONObject(prefs.getString("rwInst_$id", "{}") ?: "{}").optJSONArray("list")
+        if (a == null) emptyList() else List(a.length()) { ModEntry.fromJson(a.getJSONObject(it)) }
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    fun setInstanceMods(id: String, l: List<ModEntry>) =
+        prefs.edit().putString("rwInst_$id", JSONObject().put("list", JSONArray().apply { l.forEach { put(it.toJson()) } }).toString()).apply()
+
+    /**
+     * Pindah ke instance [to]: daftar & catatan instance sekarang disimpan, milik [to] dipasang. Semua dalam satu kali simpan.
+     * Hasil: daftar mod lengkap yang baru (game lain tidak berubah).
+     */
+    fun switchInstance(all: List<ModEntry>, to: String): List<ModEntry> {
+        val g = Game.RIMWORLD.key
+        val cur = instanceId
+        if (cur == to) return all
+        val l = instances()
+        val target = l.first { it.id == to }
+        val (rim, other) = all.partition { it.game == g }
+        val data = JSONObject(prefs.getString("rwInst_$to", "{}") ?: "{}")
+        val arr = data.optJSONArray("list") ?: JSONArray()
+        // belum ada instance sebelumnya: mod yang sudah ada ikut instance pertama
+        val next = (if (cur.isEmpty()) rim else emptyList()) + List(arr.length()) { ModEntry.fromJson(arr.getJSONObject(it)) }
+        val e = prefs.edit()
+        l.firstOrNull { it.id == cur }?.let { c ->
+            c.active = activeTreeFor(g)
+            c.out = outputFor(g)
+            val (st, sn) = lastScan(g)
+            val (ut, un) = lastUpdate(g)
+            e.putString("rwInst_$cur", JSONObject().put("list", JSONArray().apply { rim.forEach { put(it.toJson()) } })
+                .put("scan", st).put("scanN", sn).put("upd", ut).put("updN", un).toString())
+        }
+        val list = other + next
+        e.putString("list", JSONArray().apply { list.forEach { put(it.toJson()) } }.toString())
+        e.putString("activeTree_$g", target.active)
+        e.putString("outputTree_$g", target.out ?: target.mods)
+        if (cur.isNotEmpty()) {
+            e.putLong("lastScan_$g", data.optLong("scan")).putInt("lastScanN_$g", data.optInt("scanN"))
+            e.putLong("lastUpd_$g", data.optLong("upd")).putInt("lastUpdN_$g", data.optInt("updN"))
+        }
+        e.remove("rwInst_$to").putString("rwInstances", instancesJson(l)).putString("rwInstance", to).apply()
+        return list
+    }
 
     var outputTreeUri: String?
         get() = prefs.getString("outputTree", null)
