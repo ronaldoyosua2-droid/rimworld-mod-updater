@@ -726,7 +726,7 @@ class ProgressPanel(private val ctx: Context) {
             n.text = "${mark(item.state)}  ${item.name}"
             v.text = info
             n.setTextColor(colorOf(item.state)); v.setTextColor(colorOf(item.state))
-            n.setTypeface(null, if (now) Typeface.BOLD else Typeface.NORMAL)
+            n.typeface = Typeface.create(v.typeface, if (now) Typeface.BOLD else Typeface.NORMAL)
             (n.parent as View).background = if (!now) null else GradientDrawable().apply { setColor(Color.parseColor("#0A2415")); cornerRadius = px(6).toFloat() }
         }
         // ikuti mod yang sedang diproses, kecuali daftarnya baru saja digeser sendiri
