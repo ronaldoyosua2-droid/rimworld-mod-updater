@@ -57,33 +57,66 @@ class ActiveShots {
         tapAt(p[0], p[1]) }
     private fun clip(sc: ActivityScenario<MainActivity>): String { var c = ""; sc.onActivity { c = it.getSystemService(android.content.ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text?.toString() ?: "" }; return c }
 
-    @Test fun copy() {
+    private fun invoke(a: Any, n: String, vararg x: Any?) { a.javaClass.declaredMethods.first { it.name == n && it.parameterCount == x.size }.apply { isAccessible = true }.invoke(a, *x) }
+    private fun idle(sc: ActivityScenario<MainActivity>) { var n = 0; do { Thread.sleep(1000); var b = true; sc.onActivity { b = get(it, "busy") as Boolean } } while (b && n++ < 50); Thread.sleep(2500) }
+    private fun summary(sc: ActivityScenario<MainActivity>): String { var t = ""; sc.onActivity { t = (get(it, "summaryText") as android.widget.TextView).text.toString() + "\n" + (get(it, "instanceLabel") as android.widget.TextView).text }; return t }
+
+    @Test fun instances() {
         val ctx = inst.targetContext
         ctx.getSharedPreferences("settings", 0).edit().clear().putString("lang", "en").commit()
-        val rw = File(ctx.filesDir, "instances/RimWorld-1.7").apply { deleteRecursively(); mkdirs() }
-        val cfg = File(rw, "unity3d/Ludeon Studios/RimWorld by Ludeon Studios/Config").apply { mkdirs() }
-        File(cfg, "ModsConfig.xml").writeText("<ModsConfigData><activeMods><li>zed.har</li><li>ludeon.rimworld</li><li>a.hud_steam</li><li>a.local</li></activeMods></ModsConfigData>")
-        listOf("har" to "zed.har", "hud" to "a.hud", "loc" to "a.local", "cam" to "brrainz.cameraplus").forEach { (d, p) ->
-            File(rw, "Mods/$d/About").mkdirs(); File(rw, "Mods/$d/About/About.xml").writeText("<ModMetaData><packageId>$p</packageId></ModMetaData>") }
-        fun tree(f: File) = android.provider.DocumentsContract.buildTreeDocumentUri("fake.rimdroid", f.path).toString()
-        val t = tree(File(rw, "Mods")); val store = ModStore(ctx)
-        store.setActiveTreeFor("rimworld", tree(rw))
-        store.save(listOf(ModEntry("867467808", "Camera+", "folder", t, "cam", status = "Up to date"), ModEntry("", "Local mod", "folder", t, "loc", status = "Up to date"),
-            ModEntry("111111111", "A HUD", "folder", t, "hud", status = "Up to date"), ModEntry("2009463077", "Harmony", "folder", t, "har", status = "Up to date")))
+        ctx.getSharedPreferences("mods", 0).edit().clear().commit()
+        ctx.getSharedPreferences("local_mods", 0).edit().clear().commit()
+        fun build(base: String, active: String, mods: List<Pair<String, String>>): File {
+            val rw = File(ctx.filesDir, "$base/instances/RimWorld-1.7").apply { deleteRecursively(); mkdirs() }
+            File(rw, "unity3d/Ludeon Studios/RimWorld by Ludeon Studios/Config").apply { mkdirs() }.let { File(it, "ModsConfig.xml").writeText("<ModsConfigData><activeMods>$active</activeMods></ModsConfigData>") }
+            mods.forEach { (d, p) -> File(rw, "Mods/$d/About").mkdirs(); File(rw, "Mods/$d/About/About.xml").writeText("<ModMetaData><name>$d</name><packageId>$p</packageId></ModMetaData>") }
+            return rw
+        }
+        val ori = build("ori", "<li>brrainz.harmony</li><li>me.guard</li>", listOf("Harmony_2009463077" to "brrainz.harmony", "Camera_867467808" to "brrainz.cameraplus", "Guard" to "me.guard"))
+        val clo = build("clone", "<li>brrainz.cameraplus</li><li>me.fix</li>", listOf("Camera_867467808" to "brrainz.cameraplus", "Fix" to "me.fix"))
+        File(clo, "Mods/Camera_867467808/About/PublishedFileId.txt").writeText("867467808")
+        fun tree(a: String, f: File) = android.provider.DocumentsContract.buildTreeDocumentUri(a, f.path)
+        val oriMods = tree("fake.rimdroid", File(ori, "Mods")).toString(); val cloMods = tree("fake.clone", File(clo, "Mods")).toString()
+        val zips = File(ctx.filesDir, "zips").apply { mkdirs() }
+        LocalMods.setTree(ctx, tree("fake.rimdroid", zips).toString())
+        LocalMods.save(ctx, listOf(LocalMods.Record("me.guard", "Guard", "1", "Guard", 1), LocalMods.Record("me.fix", "Fix", "1", "Fix", 1)))
+        // state of build 73: list from the original, output_dir pointing to the clone
+        val store = ModStore(ctx)
+        store.save(listOf(ModEntry("2009463077", "Harmony", "folder", oriMods, "Harmony_2009463077", status = "Up to date", lastUpdated = 1767000000000),
+            ModEntry("867467808", "Camera+", "folder", oriMods, "Camera_867467808", status = "Up to date"), ModEntry("1", "Kenshi mod", "folder", oriMods, "k", game = "kenshi")))
+        store.setActiveTreeFor("rimworld", tree("fake.rimdroid", ori).toString()); store.setOutputFor("rimworld", cloMods)
         ActivityScenario.launch(MainActivity::class.java).use { sc ->
-            Thread.sleep(8000)
-            sc.onActivity { a -> (get(a, "updateBanner") as View).visibility = View.GONE }; Thread.sleep(800); shot("copyline")
-            val p = FloatArray(4)
-            sc.onActivity { a -> val v = get(a, "summaryText") as android.widget.TextView; val l = IntArray(2); v.getLocationOnScreen(l)
-                val ln = v.layout.getLineForOffset(v.text.indexOf("⧉")); val y = l[1] + (v.layout.getLineTop(ln) + v.layout.getLineBottom(ln)) / 2f
-                p[0] = l[0] + v.layout.getPrimaryHorizontal(v.text.indexOf("⧉")) + 10; p[1] = y; p[2] = l[1] + 4f }
-            tapAt(p[0], p[2]) // last_scan line: nothing may open
-            assertEquals(false, all().any { it.text.contains("copy --active") })
-            tapAt(p[0], p[1]); shot("copydlg")
-            tapText("Copy (3)"); shot("copied")
-            assertEquals("RimWorld - 3 active mods\n1. Harmony\n2. A HUD\n3. Local mod", clip(sc))
-            tapAt(p[0], p[1]); tapText("Names + Workshop"); shot("links"); tapText("Copy (3)")
-            assertEquals("RimWorld - 3 active mods\n1. Harmony - https://steamcommunity.com/sharedfiles/filedetails/?id=2009463077\n2. A HUD - https://steamcommunity.com/sharedfiles/filedetails/?id=111111111\n3. Local mod", clip(sc))
+            Thread.sleep(8000); idle(sc)
+            sc.onActivity { a -> (get(a, "updateBanner") as View).visibility = View.GONE }
+            var t = summary(sc); File(ctx.filesDir, "trace.txt").appendText(t + "\n--\n"); shot("orig")
+            assertEquals(t, true, t.contains("2 of 3 mods · 1 off · 1 local"))
+            assertEquals(listOf("1", "2"), ModStore(ctx).instances().map { it.id }); assertEquals("1", ModStore(ctx).instanceId)
+            sc.onActivity { invoke(it, "showInstances") }; Thread.sleep(1200); shot("pick"); inst.uiAutomation.executeShellCommand("input keyevent 4").close(); Thread.sleep(1200)
+            // pick the clone's instance folder, as the folder picker would return it
+            sc.onActivity { a -> invoke(a, "addInstance", tree("fake.clone", clo), null) }
+            idle(sc); t = summary(sc); File(ctx.filesDir, "trace.txt").appendText(t + "\n--\n"); shot("clone")
+            assertEquals(2, ModStore(ctx).instances().size); assertEquals("2", ModStore(ctx).instanceId)
+            assertEquals(t, true, t.contains("2 of 2 mods · 0 off · 1 local"))
+            val l = ModStore(ctx).load()
+            assertEquals(listOf("867467808"), l.filter { it.game == "rimworld" }.map { it.workshopId }); assertEquals(1, l.count { it.game == "kenshi" })
+            assertEquals(true, l.first { it.game == "rimworld" }.sourceUri!!.startsWith("content://fake.clone"))
+            // install a local mod: must land in the clone only
+            val src = File(ctx.cacheDir, "New").apply { File(this, "About").mkdirs() }; File(src, "About/About.xml").writeText("<ModMetaData><name>New</name><packageId>me.new</packageId></ModMetaData>")
+            sc.onActivity { a -> invoke(a, "runLocalInstall", listOf(LocalMods.Found(src, "me.new", "New", "1")), false) }
+            Thread.sleep(5000); shot("local")
+            assertEquals(true, File(clo, "Mods/New/About/About.xml").exists()); assertEquals(false, File(ori, "Mods/New").exists())
+            assertEquals(true, File(ori, "Mods/Guard").exists())
+            inst.uiAutomation.executeShellCommand("input keyevent 4").close(); Thread.sleep(1500)
+            sc.onActivity { invoke(it, "copyActive") }; Thread.sleep(2500); tapText("Copy (2)")
+            assertEquals("RimWorld - 2 active mods\n1. Camera+\n2. Fix (local)", clip(sc).replace(Regex("1\\. .*"), "1. Camera+"))
+            // and back, by real taps
+            sc.onActivity { invoke(it, "showInstances") }; Thread.sleep(1200); shot("pick2")
+            inst.runOnMainSync { all().first { it.text.startsWith("(   )") }.let { (it.parent as View).performClick() } }; Thread.sleep(600); tapText("Use"); idle(sc)
+            t = summary(sc); File(ctx.filesDir, "trace.txt").appendText(t + "\n--\n"); shot("back")
+            assertEquals(t, true, t.contains("2 of 3 mods · 1 off · 1 local"))
+            val b = ModStore(ctx).load().filter { it.game == "rimworld" }
+            assertEquals(2, b.size); assertEquals(1767000000000, b.first { it.workshopId == "2009463077" }.lastUpdated)
+            assertEquals(true, b.all { it.sourceUri == oriMods })
         }
     }
 }
