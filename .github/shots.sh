@@ -5,7 +5,7 @@ timeout 120 adb install -r app/build/outputs/apk/debug/app-debug.apk
 timeout 120 adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 timeout 30 adb shell pm grant $P android.permission.POST_NOTIFICATIONS
 timeout 30 adb shell dumpsys deviceidle whitelist +$P
-for T in instances; do
+for T in total; do
   echo "== $T $(date +%T)"
   timeout 240 adb shell am instrument -w -e class $P.ActiveShots#$T $P.test/androidx.test.runner.AndroidJUnitRunner || { echo "TIMEOUT Exception $T"; timeout 20 adb shell "run-as $P kill -3 \$(pidof $P)"; sleep 3; timeout 20 adb logcat -d | tail -150; }
 done

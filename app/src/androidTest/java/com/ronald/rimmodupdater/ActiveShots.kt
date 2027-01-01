@@ -61,62 +61,49 @@ class ActiveShots {
     private fun idle(sc: ActivityScenario<MainActivity>) { var n = 0; do { Thread.sleep(1000); var b = true; sc.onActivity { b = get(it, "busy") as Boolean } } while (b && n++ < 50); Thread.sleep(2500) }
     private fun summary(sc: ActivityScenario<MainActivity>): String { var t = ""; sc.onActivity { t = (get(it, "summaryText") as android.widget.TextView).text.toString() + "\n" + (get(it, "instanceLabel") as android.widget.TextView).text }; return t }
 
-    @Test fun instances() {
+    @Test fun total() {
         val ctx = inst.targetContext
         ctx.getSharedPreferences("settings", 0).edit().clear().putString("lang", "en").commit()
         ctx.getSharedPreferences("mods", 0).edit().clear().commit()
-        ctx.getSharedPreferences("local_mods", 0).edit().clear().commit()
-        fun build(base: String, active: String, mods: List<Pair<String, String>>): File {
-            val rw = File(ctx.filesDir, "$base/instances/RimWorld-1.7").apply { deleteRecursively(); mkdirs() }
-            File(rw, "unity3d/Ludeon Studios/RimWorld by Ludeon Studios/Config").apply { mkdirs() }.let { File(it, "ModsConfig.xml").writeText("<ModsConfigData><activeMods>$active</activeMods></ModsConfigData>") }
-            mods.forEach { (d, p) -> File(rw, "Mods/$d/About").mkdirs(); File(rw, "Mods/$d/About/About.xml").writeText("<ModMetaData><name>$d</name><packageId>$p</packageId></ModMetaData>") }
-            return rw
-        }
-        val ori = build("ori", "<li>brrainz.harmony</li><li>me.guard</li>", listOf("Harmony_2009463077" to "brrainz.harmony", "Camera_867467808" to "brrainz.cameraplus", "Guard" to "me.guard"))
-        val clo = build("clone", "<li>brrainz.cameraplus</li><li>me.fix</li>", listOf("Camera_867467808" to "brrainz.cameraplus", "Fix" to "me.fix"))
-        File(clo, "Mods/Camera_867467808/About/PublishedFileId.txt").writeText("867467808")
-        fun tree(a: String, f: File) = android.provider.DocumentsContract.buildTreeDocumentUri(a, f.path)
-        val oriMods = tree("fake.rimdroid", File(ori, "Mods")).toString(); val cloMods = tree("fake.clone", File(clo, "Mods")).toString()
-        val zips = File(ctx.filesDir, "zips").apply { mkdirs() }
-        LocalMods.setTree(ctx, tree("fake.rimdroid", zips).toString())
-        LocalMods.save(ctx, listOf(LocalMods.Record("me.guard", "Guard", "1", "Guard", 1), LocalMods.Record("me.fix", "Fix", "1", "Fix", 1)))
-        // state of build 73: list from the original, output_dir pointing to the clone
-        val store = ModStore(ctx)
-        store.save(listOf(ModEntry("2009463077", "Harmony", "folder", oriMods, "Harmony_2009463077", status = "Up to date", lastUpdated = 1767000000000),
-            ModEntry("867467808", "Camera+", "folder", oriMods, "Camera_867467808", status = "Up to date"), ModEntry("1", "Kenshi mod", "folder", oriMods, "k", game = "kenshi")))
-        store.setActiveTreeFor("rimworld", tree("fake.rimdroid", ori).toString()); store.setOutputFor("rimworld", cloMods)
+        val g = { m: String -> File(ctx.filesDir, "trace.txt").appendText(m + "\n") }
         ActivityScenario.launch(MainActivity::class.java).use { sc ->
-            Thread.sleep(8000); idle(sc)
-            sc.onActivity { a -> (get(a, "updateBanner") as View).visibility = View.GONE }
-            var t = summary(sc); File(ctx.filesDir, "trace.txt").appendText(t + "\n--\n"); shot("orig")
-            assertEquals(t, true, t.contains("2 of 3 mods · 1 off · 1 local"))
-            assertEquals(listOf("1", "2"), ModStore(ctx).instances().map { it.id }); assertEquals("1", ModStore(ctx).instanceId)
-            sc.onActivity { invoke(it, "showInstances") }; Thread.sleep(1200); shot("pick"); inst.uiAutomation.executeShellCommand("input keyevent 4").close(); Thread.sleep(1200)
-            // pick the clone's instance folder, as the folder picker would return it
-            sc.onActivity { a -> invoke(a, "addInstance", tree("fake.clone", clo), null) }
-            idle(sc); t = summary(sc); File(ctx.filesDir, "trace.txt").appendText(t + "\n--\n"); shot("clone")
-            assertEquals(2, ModStore(ctx).instances().size); assertEquals("2", ModStore(ctx).instanceId)
-            assertEquals(t, true, t.contains("2 of 2 mods · 0 off · 1 local"))
-            val l = ModStore(ctx).load()
-            assertEquals(listOf("867467808"), l.filter { it.game == "rimworld" }.map { it.workshopId }); assertEquals(1, l.count { it.game == "kenshi" })
-            assertEquals(true, l.first { it.game == "rimworld" }.sourceUri!!.startsWith("content://fake.clone"))
-            // install a local mod: must land in the clone only
-            val src = File(ctx.cacheDir, "New").apply { File(this, "About").mkdirs() }; File(src, "About/About.xml").writeText("<ModMetaData><name>New</name><packageId>me.new</packageId></ModMetaData>")
-            sc.onActivity { a -> invoke(a, "runLocalInstall", listOf(LocalMods.Found(src, "me.new", "New", "1")), false) }
-            Thread.sleep(5000); shot("local")
-            assertEquals(true, File(clo, "Mods/New/About/About.xml").exists()); assertEquals(false, File(ori, "Mods/New").exists())
-            assertEquals(true, File(ori, "Mods/Guard").exists())
-            inst.uiAutomation.executeShellCommand("input keyevent 4").close(); Thread.sleep(1500)
-            sc.onActivity { invoke(it, "copyActive") }; Thread.sleep(2500); tapText("Copy (2)")
-            assertEquals("RimWorld - 2 active mods\n1. Camera+\n2. Fix (local)", clip(sc).replace(Regex("1\\. .*"), "1. Camera+"))
-            // and back, by real taps
-            sc.onActivity { invoke(it, "showInstances") }; Thread.sleep(1200); shot("pick2")
-            inst.runOnMainSync { all().first { it.text.startsWith("(   )") }.let { (it.parent as View).performClick() } }; Thread.sleep(600); tapText("Use"); idle(sc)
-            t = summary(sc); File(ctx.filesDir, "trace.txt").appendText(t + "\n--\n"); shot("back")
-            assertEquals(t, true, t.contains("2 of 3 mods · 1 off · 1 local"))
-            val b = ModStore(ctx).load().filter { it.game == "rimworld" }
-            assertEquals(2, b.size); assertEquals(1767000000000, b.first { it.workshopId == "2009463077" }.lastUpdated)
-            assertEquals(true, b.all { it.sourceUri == oriMods })
+            Thread.sleep(8000)
+            lateinit var p: ProgressPanel
+            sc.onActivity { a -> (get(a, "updateBanner") as View).visibility = View.GONE; p = get(a, "panel") as ProgressPanel }
+            fun t(n: String) = (get(p, n) as android.widget.TextView).text.toString()
+            fun sv() = get(p, "scroll") as android.widget.ScrollView
+            p.start("UPDATE · 73 MODS", "Connecting to Steam…", "LOGIN")
+            p.items("Updating 73 mods", (1..73).map { "Mod number $it" + (if (it % 9 == 0) " with a very long name that does not fit on the line" else "") to if (it == 5) 0L else it * 1048576L })
+            fun run(i: Int) { p.begin(i); p.title("Mod number ${i + 1}"); p.caption("UPDATE · ${i + 1} OF 73"); p.badge("DOWNLOAD") }
+            for (i in 0..9) { run(i); p.fraction(1f); p.end(i, i != 3) }
+            run(10); Thread.sleep(2500)
+            g("fresh ${t("pctView")} ${t("totalPct")} ${t("totalText")} | ${t("captionView")} | ${t("listView")} | ${JobState.title} / ${JobState.text.lines().first()}")
+            assertEquals("0%", t("pctView"))
+            p.fraction(1f); Thread.sleep(300); p.copying(); p.fraction(0f); p.fraction(0.5f)
+            p.stats("1/2" to "files copied", "145 KB/s" to "speed", "~3 s" to "left", "2 s" to "elapsed"); p.detail("Copying…")
+            repeat(5) { p.log("FILE", "Common/Assemblies/File$it.dll", "✓") }
+            Thread.sleep(2500); shot("batch")
+            g("copy ${t("pctView")} ${t("totalPct")} ${t("totalText")}")
+            val r = android.graphics.Rect(); var vis = false; var bottom = 0
+            inst.runOnMainSync { val log = all().last { it.text.toString() == "LOG" && it.isShown }; vis = log.getGlobalVisibleRect(r) && r.height() == log.height; val l = IntArray(2); p.island.getLocationOnScreen(l); bottom = l[1] + p.island.height }
+            val h = ctx.resources.displayMetrics.heightPixels
+            g("log visible=$vis bottom=$bottom screen=$h scrollY=${sv().scrollY}")
+            assertEquals(true, vis); assertEquals(true, bottom < h)
+            // real swipe on the list
+            val y0 = sv().scrollY; val l = IntArray(2); inst.runOnMainSync { sv().getLocationOnScreen(l) }
+            val x = l[0] + sv().width / 2; val a = l[1] + sv().height * 4 / 5; val b = l[1] + sv().height / 5
+            inst.uiAutomation.executeShellCommand("input swipe $x $a $x $b 300").close(); Thread.sleep(1500)
+            val y1 = sv().scrollY; shot("swiped"); assertEquals(true, y1 > y0 + 50)
+            p.end(10, true); run(11); Thread.sleep(1000); val y2 = sv().scrollY
+            g("scroll $y0 $y1 $y2"); assertEquals(y1, y2) // does not jump back while being scrolled
+            Thread.sleep(5000); p.fraction(0.2f); Thread.sleep(1500); g("follow ${sv().scrollY}"); assertEquals(true, sv().scrollY < y1)
+            inst.runOnMainSync { p.island.toggle() }; Thread.sleep(1800); shot("small"); inst.runOnMainSync { p.island.toggle() }
+            p.end(11, true); for (i in 12..72) { run(i); p.fraction(1f); p.end(i, true) }
+            p.caption("UPDATE · DONE"); p.title("72 of 73 succeeded"); p.badge("DONE"); p.fraction(1f); p.detail(""); p.finish(); Thread.sleep(2500); shot("done")
+            g("done ${t("totalPct")} ${t("totalText")} | ${t("listView")} | ${JobState.title}"); assertEquals("100%", t("totalPct"))
+            // one mod: as before
+            p.start("UPDATE · 1 MODS", "x", "LOGIN"); p.items("Updating 1 mods", listOf("Harmony" to 2000000L)); p.begin(0); p.caption("UPDATE · 1 OF 1"); p.title("Harmony"); p.badge("DOWNLOAD"); p.fraction(0.4f); Thread.sleep(2500); shot("single")
+            assertEquals(false, (get(p, "totalBox") as View).isShown); assertEquals(false, sv().isShown)
         }
     }
 }
